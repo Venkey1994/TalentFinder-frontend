@@ -404,7 +404,7 @@ export default function SelectSourceModal({
     fetchData(); // Refresh the list
   };
 
-  // Handle auto-select after upload
+  // Handle auto-select after upload — auto-start scoring immediately
   const handleAutoSelectAfterUpload = async (resumeId: string, candidateName: string) => {
     // Close upload modal
     setShowUploadModal(false);
@@ -412,16 +412,68 @@ export default function SelectSourceModal({
     // Refresh the list to include the new resume
     await fetchData();
 
-    // Auto-select the uploaded resume
-    setSelectedResumes(prev => {
-      if (!prev.includes(resumeId)) {
-        return [...prev, resumeId];
-      }
-      return prev;
-    });
+    // Auto-start scoring for the uploaded resume (no confirmation needed)
+    const resumesToScore = [resumeId];
 
-    // Show success message
-    toast.success(`Resume uploaded! "${candidateName}" is now selected. Add more or click "Score Resumes" to continue.`);
+    // Check if already scored
+    try {
+      const checkResult = await scoringService.checkExistingScores(jobId, resumesToScore);
+      if (checkResult.existing_count > 0 && checkResult.new_count === 0) {
+        toast.info(`"${candidateName}" is already scored for this position.`);
+        if (onScoringComplete) onScoringComplete();
+        return;
+      }
+      if (checkResult.existing_count > 0) {
+        const existingIds = new Set(checkResult.existing_scores.map((s: any) => s.resume_id));
+        if (existingIds.has(resumeId)) {
+          toast.info(`"${candidateName}" is already scored for this position.`);
+          if (onScoringComplete) onScoringComplete();
+          return;
+        }
+      }
+    } catch (error) {
+      console.error('Error checking existing scores:', error);
+    }
+
+    // Initialize progress and start scoring
+    const initialItems: ProgressItem[] = [{
+      resumeId,
+      candidateName,
+      status: 'processing' as const,
+    }];
+
+    setProgressItems(initialItems);
+    setScoringStats({ queued: 0, processing: 1, completed: 0, failed: 0 });
+    setShowProgressModal(true);
+    setSubmitting(true);
+
+    try {
+      const result = await scoringService.scoreResume(jobId, resumeId);
+      setProgressItems([{
+        resumeId,
+        candidateName,
+        status: 'completed' as const,
+        score: Math.round(result.overall_score),
+        matchStatus: result.match_status,
+      }]);
+      setScoringStats({ queued: 0, processing: 0, completed: 1, failed: 0 });
+      toast.success(`"${candidateName}" scored successfully!`);
+    } catch (error: any) {
+      setProgressItems([{
+        resumeId,
+        candidateName,
+        status: 'failed' as const,
+        errorMessage: error?.message || 'Scoring failed',
+      }]);
+      setScoringStats({ queued: 0, processing: 0, completed: 0, failed: 1 });
+      toast.error(`Scoring failed for "${candidateName}"`);
+    }
+
+    setSubmitting(false);
+    // Auto-close modals and redirect to scored resumes tab
+    setShowProgressModal(false);
+    if (onScoringComplete) onScoringComplete();
+    onClose();
   };
 
   // Toggle folder expansion

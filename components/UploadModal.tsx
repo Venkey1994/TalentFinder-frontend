@@ -503,13 +503,17 @@ export default function UploadModal({ folders, tenant, uploadSection, onClose, o
         return;
       }
 
-      // Success - show success state with scoring option for single uploads
+      // Success - auto-trigger scoring for single uploads when in scoring context
       if (activeTab === 'single' && result.resumeId && onScoreResume) {
-        setUploadSuccess({
-          resumeId: result.resumeId,
-          candidateName: result.candidateName || selectedFiles[0]?.name || 'Resume'
-        });
+        const resumeId = result.resumeId;
+        const candidateName = result.candidateName || selectedFiles[0]?.name || 'Resume';
+        setUploadSuccess({ resumeId, candidateName });
         setIsUploading(false);
+        // Auto-trigger scoring immediately (no manual button click needed)
+        setTimeout(() => {
+          onScoreResume(resumeId, candidateName);
+          onClose();
+        }, 800);
         return;
       }
 
@@ -572,49 +576,22 @@ export default function UploadModal({ folders, tenant, uploadSection, onClose, o
         </div>
 
         <div className="p-4 sm:p-6">
-          {/* Success State with Scoring Option */}
+          {/* Success State — auto-scoring in progress */}
           {uploadSuccess ? (
             <div className="text-center py-6 sm:py-8">
               <div className="w-12 h-12 sm:w-16 sm:h-16 bg-green-100 rounded-full flex items-center justify-center mx-auto mb-3 sm:mb-4">
                 <CheckCircle className="w-6 h-6 sm:w-8 sm:h-8 text-green-600" />
               </div>
               <h3 className="text-base sm:text-lg font-medium text-gray-900 mb-1.5 sm:mb-2">Resume Uploaded Successfully!</h3>
-              <p className="text-sm sm:text-base text-gray-600 mb-4 sm:mb-6 px-2">
+              <p className="text-sm sm:text-base text-gray-600 mb-2 px-2">
                 {uploadSuccess.candidateName} has been added to your resume database.
               </p>
-
-              <div className="space-y-2 sm:space-y-3 max-w-sm mx-auto">
-                <button
-                  onClick={() => {
-                    onScoreResume?.(uploadSuccess.resumeId, uploadSuccess.candidateName);
-                    onClose();
-                  }}
-                  className="w-full px-4 sm:px-6 py-2.5 sm:py-3 bg-gray-800 text-white rounded-lg hover:bg-gray-900 transition-colors flex items-center justify-center gap-2 text-sm sm:text-base"
-                >
-                  <Target className="w-4 h-4 sm:w-5 sm:h-5" />
-                  Score Against a Job
-                </button>
-
-                {onViewResume && (
-                  <button
-                    onClick={() => {
-                      onViewResume(uploadSuccess.resumeId);
-                      onClose();
-                    }}
-                    className="w-full px-4 sm:px-6 py-2.5 sm:py-3 border border-gray-300 text-gray-700 rounded-lg hover:bg-gray-50 transition-colors flex items-center justify-center gap-2 text-sm sm:text-base"
-                  >
-                    <Eye className="w-4 h-4 sm:w-5 sm:h-5" />
-                    View Resume Details
-                  </button>
-                )}
-
-                <button
-                  onClick={onClose}
-                  className="w-full px-4 sm:px-6 py-2.5 sm:py-3 text-gray-500 hover:text-gray-700 transition-colors text-sm sm:text-base"
-                >
-                  Done
-                </button>
-              </div>
+              {onScoreResume && (
+                <p className="text-sm text-gray-500 flex items-center justify-center gap-2">
+                  <Target className="w-4 h-4 animate-spin" />
+                  Starting scoring...
+                </p>
+              )}
             </div>
           ) : (
           <>
