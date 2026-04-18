@@ -4,6 +4,7 @@ import { useState, useEffect } from 'react';
 import { User, Tenant, UserRole } from '@/lib/types/tenant';
 import { Clock, Building2, CreditCard, CalendarDays } from 'lucide-react';
 import { useQuota } from '@/contexts/QuotaContext';
+import { formatIST, formatISTDate } from '@/lib/utils/dateUtils';
 
 interface WelcomeBannerProps {
   user?: User;
@@ -42,16 +43,25 @@ function getInitials(name: string): string {
 }
 
 function formatDateTime(date: Date): string {
-  return date.toLocaleDateString('en-US', {
+  return date.toLocaleDateString('en-IN', {
+    timeZone: 'Asia/Kolkata',
     weekday: 'long',
     year: 'numeric',
     month: 'long',
     day: 'numeric',
-  }) + ' \u00B7 ' + date.toLocaleTimeString('en-US', {
+  }) + ' \u00B7 ' + date.toLocaleTimeString('en-IN', {
+    timeZone: 'Asia/Kolkata',
     hour: 'numeric',
     minute: '2-digit',
     hour12: true,
   });
+}
+
+function getISTHour(date: Date): number {
+  return parseInt(
+    new Intl.DateTimeFormat('en-IN', { timeZone: 'Asia/Kolkata', hour: 'numeric', hour12: false }).format(date),
+    10
+  );
 }
 
 function formatLastLogin(lastLogin: string): string {
@@ -67,13 +77,7 @@ function formatLastLogin(lastLogin: string): string {
   if (diffHours < 24) return `${diffHours} hour${diffHours === 1 ? '' : 's'} ago`;
   if (diffDays < 7) return `${diffDays} day${diffDays === 1 ? '' : 's'} ago`;
 
-  return loginDate.toLocaleDateString('en-US', {
-    month: 'short',
-    day: 'numeric',
-    year: 'numeric',
-    hour: 'numeric',
-    minute: '2-digit',
-  });
+  return formatIST(lastLogin);
 }
 
 export default function WelcomeBanner({ user, tenant }: WelcomeBannerProps) {
@@ -86,7 +90,7 @@ export default function WelcomeBanner({ user, tenant }: WelcomeBannerProps) {
   }, []);
 
   const firstName = user?.name?.split(' ')[0] || 'there';
-  const greeting = getGreeting(now.getHours());
+  const greeting = getGreeting(getISTHour(now));
 
   return (
     <div className="relative overflow-hidden rounded-xl bg-gradient-to-r from-gray-800 via-gray-900 to-indigo-950 p-6 text-white shadow-lg">
@@ -140,7 +144,7 @@ export default function WelcomeBanner({ user, tenant }: WelcomeBannerProps) {
           ) : user?.createdAt ? (
             <span className="inline-flex items-center gap-1.5 text-xs text-gray-400">
               <Clock className="h-3.5 w-3.5" />
-              Member since {new Date(user.createdAt).toLocaleDateString('en-US', { month: 'short', day: 'numeric', year: 'numeric' })}
+              Member since {formatISTDate(user.createdAt)}
             </span>
           ) : null}
         </div>

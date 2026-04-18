@@ -30,6 +30,7 @@ import userService, { ApiUser } from '@/lib/services/userService';
 import { useAuth } from '@/components/providers/AuthProvider';
 import { useSearchParams } from 'next/navigation';
 import FeatureGate from '@/components/shared/FeatureGate';
+import { formatISTTime } from '@/lib/utils/dateUtils';
 
 export default function TeamChatPage() {
   const searchParams = useSearchParams();
@@ -723,7 +724,7 @@ export default function TeamChatPage() {
                             }`}
                           >
                             <span className="text-[11px] text-gray-400">
-                              {new Date(message.created_at).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}
+                              {formatISTTime(message.created_at)}
                             </span>
                             {message.is_pinned && (
                               <span className="flex items-center gap-0.5 text-[11px] text-amber-500">
@@ -882,21 +883,16 @@ export default function TeamChatPage() {
                   />
                 </div>
                 <div className="flex-1 min-w-0">
-                  <p className="text-sm font-medium text-gray-900 truncate">{member.name}</p>
+                  <p className="text-sm font-medium text-gray-900 truncate">
+                    {member.name}
+                    {member.user_id === currentUser?.id && (
+                      <span className="text-gray-400 font-normal"> (You)</span>
+                    )}
+                  </p>
                   <p className="text-xs text-gray-500 truncate">{member.role}</p>
                 </div>
               </div>
             ))}
-          </div>
-
-          <div className="p-3 border-t border-gray-200">
-            <button
-              onClick={openAddMembersModal}
-              className="w-full flex items-center justify-center gap-2 px-4 py-2 border border-gray-300 rounded-lg text-sm font-medium text-gray-700 hover:bg-gray-50 transition-colors"
-            >
-              <Plus className="w-4 h-4" />
-              Add Members
-            </button>
           </div>
         </div>
       )}

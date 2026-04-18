@@ -1,5 +1,8 @@
 "use client";
 
+// ⚠️ MIRROR PAGE: This pricing page is mirrored with components/auth/PlanSelectionModal.tsx
+// Any changes to plan display, free-trial logic, or quota rendering MUST be applied to both files.
+
 import { useState, useEffect, useRef } from "react";
 import Link from "next/link";
 import { Check, Sparkles, Building2, Users, Zap, Loader2 } from "lucide-react";
@@ -146,25 +149,26 @@ interface Addon {
   updated_at?: string;
 }
 
+interface FreeTrialFeature {
+  feature_key: string;
+  feature_name: string;
+  feature_category: string;
+  icon_name?: string;
+  quota_key: string | null;
+  quota_limit: number | null;
+}
+
 interface FreeTrialData {
   id?: number;
   trial_days: number;
-  features: {
-    // Support both uppercase (legacy) and lowercase (API) property names
-    MAX_JOBS?: number;
-    MAX_SEATS?: number;
-    ASSESSMENTS?: number;
-    AI_INTERVIEW?: number;
-    RESUME_SCORING?: number;
-    RESUME_STORAGE?: number;
-    max_jobs?: number;
-    max_seats?: number;
-    assessments?: number;
-    ai_interview?: number;
-    resume_scoring?: number;
-    resume_storage?: number;
+  plan_name?: string;
+  features: FreeTrialFeature[];
+  quotas: {
+    MAX_SEATS?: number | string;
+    MAX_JOBS?: number | string;
+    STORAGE_GB?: number;
+    API_RATE_LIMIT?: number;
   };
-  trial_includes: string[];
 }
 
 interface PlanSettingsData {
@@ -353,9 +357,9 @@ export default function PricingPage() {
           })
           .filter((plan): plan is DisplayPlan => plan !== null)
           .sort((a, b) => {
-            // Sort by price (monthly price as baseline)
-            const orderA = a.monthlyPrice || 0;
-            const orderB = b.monthlyPrice || 0;
+            const tierOrder: Record<string, number> = { STARTER: 0, PROFESSIONAL: 1, ENTERPRISE: 2 };
+            const orderA = tierOrder[(a.planTier || '').toUpperCase()] ?? 99;
+            const orderB = tierOrder[(b.planTier || '').toUpperCase()] ?? 99;
             return orderA - orderB;
           });
 
@@ -485,7 +489,7 @@ export default function PricingPage() {
           </h1>
           <p className="text-xl text-gray-600 dark:text-gray-400 max-w-2xl mx-auto">
             {freeTrial ? (
-              <>Start with a {freeTrial.trial_days}-day free trial. No credit card required.</>
+              <>Start with a {freeTrial.trial_days}-{freeTrial.trial_days === 1 ? 'day' : 'days'} free trial. No credit card required.</>
             ) : (
               <>Start with a free trial. No credit card required.</>
             )}
@@ -543,12 +547,30 @@ export default function PricingPage() {
         {/* Pricing Cards - Interactive Hover Design */}
         {(() => {
           // Create a free trial plan card if freeTrial config exists
-          // Handle both uppercase (MAX_JOBS) and lowercase (max_jobs) property names from API
-          const trialFeatures = freeTrial?.features || {};
+          const buildTrialQuotas = (trial: FreeTrialData): PlanQuotas => {
+            const q = trial.quotas || {};
+            const result: PlanQuotas = {
+              max_seats: q.MAX_SEATS,
+              max_jobs: q.MAX_JOBS,
+              total_resume_storage: typeof q.STORAGE_GB === 'number' ? q.STORAGE_GB : undefined,
+            };
+            for (const feature of trial.features || []) {
+              if (feature.quota_key && feature.quota_limit !== null) {
+                switch (feature.quota_key) {
+                  case 'RU': result.RU = feature.quota_limit ?? undefined; break;
+                  case 'RS': result.RS = feature.quota_limit ?? undefined; break;
+                  case 'AS': result.AS = feature.quota_limit ?? undefined; break;
+                  case 'AIU': result.AIU = feature.quota_limit ?? undefined; break;
+                }
+              }
+            }
+            return result;
+          };
+
           const freeTrialCard: DisplayPlan | null = freeTrial ? {
             id: 'free-trial',
             name: 'Free Trial',
-            description: freeTrial.trial_days + " days free • No credit card required",
+            description: freeTrial.trial_days + (freeTrial.trial_days === 1 ? " day" : " days") + " free • No credit card required",
             basePrice: 0,
             monthlyPrice: 0,
             yearlyPrice: 0,
@@ -558,32 +580,25 @@ export default function PricingPage() {
             icon: Sparkles,
             gradient: 'from-emerald-500 to-teal-600',
             popular: false,
-            features: freeTrial.trial_includes || [],
+            features: (freeTrial.features || []).map(f => f.feature_name),
             trialDays: freeTrial.trial_days,
-            quotas: {
-              max_jobs: trialFeatures.MAX_JOBS ?? trialFeatures.max_jobs,
-              max_seats: trialFeatures.MAX_SEATS ?? trialFeatures.max_seats,
-              AS: trialFeatures.ASSESSMENTS ?? trialFeatures.assessments,
-              AIU: trialFeatures.AI_INTERVIEW ?? trialFeatures.ai_interview,
-              RS: trialFeatures.RESUME_SCORING ?? trialFeatures.resume_scoring,
-              RU: trialFeatures.RESUME_STORAGE ?? trialFeatures.resume_storage,
-            },
+            quotas: buildTrialQuotas(freeTrial),
             planSlug: 'free-trial',
           } : null;
 
           // Combine free trial card with other plans
           const allPlans = freeTrialCard ? [...plans, freeTrialCard] : plans;
 
-          // Sort plans: ascending order (lowest price first, free trial first)
+          // Sort plans: Free Trial first, then STARTER > PROFESSIONAL > ENTERPRISE
+          const tierOrder: Record<string, number> = { STARTER: 0, PROFESSIONAL: 1, ENTERPRISE: 2 };
           const sortedPlans = [...allPlans].sort((a, b) => {
             const aIsTrial = a.id === 'free-trial';
             const bIsTrial = b.id === 'free-trial';
-            if (aIsTrial) return -1; // Trial goes first
-            if (bIsTrial) return 1; // Trial goes first
-            // Sort by price ascending (lowest first)
-            const priceA = a.yearlyPrice || a.monthlyPrice || 0;
-            const priceB = b.yearlyPrice || b.monthlyPrice || 0;
-            return priceA - priceB;
+            if (aIsTrial) return -1;
+            if (bIsTrial) return 1;
+            const orderA = tierOrder[(a.planTier || '').toUpperCase()] ?? 99;
+            const orderB = tierOrder[(b.planTier || '').toUpperCase()] ?? 99;
+            return orderA - orderB;
           });
 
           // Build Custom plan card with ALL features from paid plans, placed last
@@ -702,7 +717,7 @@ export default function PricingPage() {
                           {isTrialPlan ? (
                             <div className="flex items-baseline gap-2">
                               <span className="text-3xl font-bold text-gray-900 dark:text-white">Free</span>
-                              <span className="text-gray-500 text-sm">for {plan.trialDays} days</span>
+                              <span className="text-gray-500 text-sm">for {plan.trialDays} {plan.trialDays === 1 ? 'day' : 'days'}</span>
                             </div>
                           ) : (plan.monthlyPrice || plan.yearlyPrice) ? (
                             <>
@@ -769,7 +784,6 @@ export default function PricingPage() {
                                     { label: 'Resume Scores', value: 'Unlimited' },
                                     { label: 'Assessments', value: 'Unlimited' },
                                     { label: 'AI Interviews', value: 'Unlimited' },
-                                    { label: 'Total Storage', value: 'Unlimited' },
                                   ].map((item) => (
                                     <div key={item.label} className="flex justify-between items-center">
                                       <span className="text-gray-500">{item.label}</span>
@@ -842,14 +856,6 @@ export default function PricingPage() {
                                     <span className="text-gray-500">AI Interviews</span>
                                     <span className="font-semibold text-gray-900 dark:text-white">
                                       {normalizedQuotas.AIU.toLocaleString()}
-                                    </span>
-                                  </div>
-                                )}
-                                {normalizedQuotas.total_resume_storage !== undefined && normalizedQuotas.total_resume_storage >= 1 && (
-                                  <div className="flex justify-between items-center">
-                                    <span className="text-gray-500">Total Storage</span>
-                                    <span className="font-semibold text-gray-900 dark:text-white">
-                                      {normalizedQuotas.total_resume_storage.toLocaleString()}
                                     </span>
                                   </div>
                                 )}

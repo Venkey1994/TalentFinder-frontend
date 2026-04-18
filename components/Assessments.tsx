@@ -17,58 +17,16 @@ import { assessmentService } from '@/lib/services';
 import { recordAssessment } from '@/lib/services/usageTrackingService';
 import api from '@/lib/services/api';
 import { proctoringService, ProctoringSettings, ProctoringEvent } from '@/lib/services/proctoringService';
-import { AlertTriangle, RefreshCw } from 'lucide-react';
+import { AlertTriangle, RefreshCw, Send } from 'lucide-react';
 import { stripVersionFromTitle } from '@/lib/utils/assessmentUtils';
+import { formatIST, formatISTDate, formatISTTime } from '@/lib/utils/dateUtils';
 import VersionBadge from './VersionBadge';
 import { useGlobalDialog } from '@/components/providers/GlobalDialogProvider';
 import { toast } from 'sonner';
 
-// Helper function to format dates in IST timezone (matching resume-view implementation)
-const formatDateTimeIST = (dateStr: string | null | undefined, options?: { includeTime?: boolean }) => {
-  if (!dateStr) return '';
-  // Add 'Z' if not present to ensure UTC interpretation
-  const dateWithZ = dateStr + (dateStr.includes('Z') ? '' : 'Z');
-  const date = new Date(dateWithZ);
 
-  const dateOptions: Intl.DateTimeFormatOptions = {
-    timeZone: 'Asia/Kolkata', // IST = UTC+5:30
-    month: 'short',
-    day: 'numeric',
-    year: 'numeric',
-  };
-  if (options?.includeTime) {
-    dateOptions.hour = '2-digit';
-    dateOptions.minute = '2-digit';
-    dateOptions.hour12 = true;
-  }
-  return date.toLocaleString('en-IN', dateOptions);
-};
-
-const formatTimeIST = (dateStr: string | null | undefined) => {
-  if (!dateStr) return '';
-  // Add 'Z' if not present to ensure UTC interpretation
-  const dateWithZ = dateStr + (dateStr.includes('Z') ? '' : 'Z');
-  const date = new Date(dateWithZ);
-  return date.toLocaleTimeString('en-IN', {
-    timeZone: 'Asia/Kolkata', // IST = UTC+5:30
-    hour: '2-digit',
-    minute: '2-digit',
-    hour12: true,
-  });
-};
-
-const formatDateOnlyIST = (dateStr: string | null | undefined) => {
-  if (!dateStr) return '';
-  // Add 'Z' if not present to ensure UTC interpretation
-  const dateWithZ = dateStr + (dateStr.includes('Z') ? '' : 'Z');
-  const date = new Date(dateWithZ);
-  return date.toLocaleDateString('en-IN', {
-    timeZone: 'Asia/Kolkata', // IST = UTC+5:30
-    month: 'short',
-    day: 'numeric',
-    year: 'numeric',
-  });
-};
+const ASSESSMENTS_PAGE_SIZE = 12;
+const INVITATIONS_PAGE_SIZE = 10;
 
 interface AssessmentsProps {
   jobs: Job[];
@@ -82,12 +40,14 @@ interface AssessmentsProps {
 export default function Assessments({ jobs, onOpenCandidateView, onNavigateToJDCreation, autoOpenCreate, preSelectedJdId, preSelectedJdTitle }: AssessmentsProps) {
   const router = useRouter();
   const dialog = useGlobalDialog();
-  const { user, isTenantAdmin, hasPermission } = useAuth();
+  const { user, isTenantAdmin, hasPermission, hasPermissionCode } = useAuth();
 
   // Permission checks for CRUD operations (bypass for tenant admin)
   const canCreateAssessment = isTenantAdmin || (user?.permissions?.canCreateAssessments ?? false);
   const canUpdateAssessment = isTenantAdmin || (user?.permissions?.canUpdateAssessments ?? false);
   const canDeleteAssessment = isTenantAdmin || (user?.permissions?.canDeleteAssessments ?? false);
+  const canDownloadAssessmentPDF = isTenantAdmin || (user?.permissions?.canDownloadAssessmentPDF ?? false);
+  const canBatchDownloadAssessmentPDF = isTenantAdmin || hasPermissionCode('assessments:batch_download') || (user?.permissions?.canExport ?? false);
 
   const [activeTab, setActiveTab] = useState<'all' | 'active' | 'draft' | 'completed' | 'audit' | 'consent' | 'archived' | 'settings'>('all');
   const [settingsSubTab, setSettingsSubTab] = useState<'proctoring' | 'topics'>('proctoring');
@@ -115,13 +75,22 @@ export default function Assessments({ jobs, onOpenCandidateView, onNavigateToJDC
     completed: 0,
     failed: 0,
   });
+  const [editingEmailId, setEditingEmailId] = useState<string | null>(null);
+  const [newEmailValue, setNewEmailValue] = useState('');
+  const [isSendingChangeEmail, setIsSendingChangeEmail] = useState(false);
   const [isLoading, setIsLoading] = useState(false);
   const [apiAssessments, setApiAssessments] = useState<any[]>([]);
+  const [assessmentCurrentPage, setAssessmentCurrentPage] = useState(1);
+  const [assessmentTotalItems, setAssessmentTotalItems] = useState(0);
+  const [assessmentTotalPages, setAssessmentTotalPages] = useState(1);
   const [viewMode, setViewMode] = useState<'grid' | 'list'>('list');
   const [availableUnits, setAvailableUnits] = useState<number | null>(null);
   const [totalUnits, setTotalUnits] = useState<number>(10); // Total subscription limit
   const [isUnlimited, setIsUnlimited] = useState<boolean>(false); // Track if quota is unlimited
   const [quotaPercentage, setQuotaPercentage] = useState<number>(0); // Percentage of quota used
+  const [trackingCurrentPage, setTrackingCurrentPage] = useState(1);
+  const [trackingTotalItems, setTrackingTotalItems] = useState(0);
+  const [trackingTotalPages, setTrackingTotalPages] = useState(1);
 
   // Proctoring settings from API
   const [proctoringSettings, setProctoringSettings] = useState<ProctoringSettings | null>(null);
@@ -168,6 +137,152 @@ export default function Assessments({ jobs, onOpenCandidateView, onNavigateToJDC
   });
   const [isLoadingStats, setIsLoadingStats] = useState(false);
 
+  const getAssessmentStatusFilter = (tab: typeof activeTab) => {
+    if (tab === 'active') return 'published';
+    if (tab === 'draft') return 'draft';
+    if (tab === 'completed') return 'closed';
+    if (tab === 'archived') return 'archived';
+    return undefined;
+  };
+
+  const mapAssessmentFromApi = (a: any, index: number) => {
+    const rawStatus = (a.status || 'draft').toLowerCase();
+    const shortId = a.short_id || `AS-${String(a.sequence_number || index + 1).padStart(3, '0')}`;
+    return {
+      id: a.id,
+      short_id: shortId,
+      sequence_number: a.sequence_number,
+      title: a.title,
+      description: a.description,
+      type: a.technical_enabled ? 'Technical' : a.hr_enabled ? 'Behavioral' : 'Aptitude',
+      duration: `${a.duration_minutes} min`,
+      duration_minutes: a.duration_minutes,
+      questions: (a.hr_enabled ? 10 : 0) + (a.technical_enabled ? 10 : 0) + (a.coding_enabled ? 5 : 0),
+      candidates: a.invitations_count || 0,
+      invitations_count: a.invitations_count || 0,
+      completed_count: a.completed_count || 0,
+      passed_count: a.passed_count || 0,
+      average_score: a.average_score,
+      pass_rate: a.pass_rate,
+      status: rawStatus === 'published' ? 'Active' : rawStatus === 'closed' ? 'Completed' : rawStatus === 'archived' ? 'Archived' : 'Draft',
+      passRate: a.completed_count > 0 ? `${Math.round((a.passed_count / a.completed_count) * 100)}%` : 'N/A',
+      created: a.created_at?.split('T')[0] || new Date().toISOString().split('T')[0],
+      created_at: a.created_at,
+      updated_at: a.updated_at,
+      created_by_name: a.created_by_name || 'System',
+      version: a.version || 1,
+      jd_id: a.jd_id,
+      jd_short_id: a.jd_short_id,
+      jd_version: a.jd_version,
+      job: { title: a.jd_title || 'General Assessment', department: 'Engineering', version: a.jd_version },
+      hr_enabled: a.hr_enabled,
+      hr_percentage: a.hr_percentage,
+      hr_topics: a.hr_topics,
+      technical_enabled: a.technical_enabled,
+      technical_percentage: a.technical_percentage,
+      technical_topics: a.technical_topics,
+      coding_enabled: a.coding_enabled,
+      coding_percentage: a.coding_percentage,
+      coding_topics: a.coding_topics,
+      coding_languages: a.coding_languages,
+      proctoring_enabled: a.proctoring_enabled,
+      average_time_seconds: a.average_time_seconds,
+      hr_score: a.hr_score,
+      technical_score: a.technical_score,
+      coding_score: a.coding_score,
+    };
+  };
+
+  const closeTrackInvitesModal = () => {
+    setShowTrackInvitesModal(false);
+    setSelectedAssessmentForTracking(null);
+    setTrackingInvitations([]);
+    setTrackingCurrentPage(1);
+    setTrackingTotalItems(0);
+    setTrackingTotalPages(1);
+    setEditingEmailId(null);
+    setNewEmailValue('');
+  };
+
+  const loadAssessmentsPage = async (page: number) => {
+    setIsLoading(true);
+    try {
+      const filters: any = {
+        page,
+        page_size: ASSESSMENTS_PAGE_SIZE,
+      };
+      if (preSelectedJdId) {
+        filters.jd_id = preSelectedJdId;
+      }
+      const status = getAssessmentStatusFilter(activeTab);
+      if (status) {
+        filters.status = status;
+      }
+
+      const response = await assessmentService.list(filters);
+      const mapped = (response.items || []).map((a: any, index: number) =>
+        mapAssessmentFromApi(a, (page - 1) * ASSESSMENTS_PAGE_SIZE + index)
+      );
+
+      setApiAssessments(mapped);
+      setAssessmentTotalItems(response.total || 0);
+      setAssessmentTotalPages(response.total_pages || 1);
+
+      if ((response.items?.length || 0) === 0 && response.total > 0 && page > 1) {
+        setAssessmentCurrentPage(Math.min(page - 1, response.total_pages || 1));
+      }
+    } catch (error) {
+      console.log('[TalentFlow] Failed to load assessments:', error);
+      setApiAssessments([]);
+      setAssessmentTotalItems(0);
+      setAssessmentTotalPages(1);
+    } finally {
+      setIsLoading(false);
+    }
+  };
+
+  const loadTrackingInvitations = async (assessment: any, page: number) => {
+    setIsLoadingInvitations(true);
+    try {
+      const response = await assessmentService.listInvitations(assessment.id, {
+        page,
+        page_size: INVITATIONS_PAGE_SIZE,
+      });
+      const invitations = response.items || [];
+      setTrackingInvitations(invitations);
+      setTrackingTotalItems(response.total || 0);
+      const totalPages = Math.max(1, Math.ceil((response.total || 0) / INVITATIONS_PAGE_SIZE));
+      setTrackingTotalPages(totalPages);
+
+      const stats = {
+        total: response.total || invitations.length,
+        sent: invitations.filter((inv: any) => inv.status === 'sent' || inv.status === 'pending' || inv.status === 'opened').length,
+        started: invitations.filter((inv: any) => inv.status === 'started' || (inv.started_at && inv.status !== 'completed')).length,
+        completed: invitations.filter((inv: any) => inv.status === 'completed' || inv.completed_at).length,
+        failed: invitations.filter((inv: any) => ['expired', 'failed', 'bounced', 'abandoned'].includes(inv.status)).length,
+      };
+      setInvitationStats(stats);
+
+      if (invitations.length === 0 && (response.total || 0) > 0 && page > 1) {
+        setTrackingCurrentPage(Math.min(page - 1, totalPages));
+      }
+    } catch (error) {
+      console.error('Failed to load invitations:', error);
+      setTrackingInvitations([]);
+      setTrackingTotalItems(0);
+      setTrackingTotalPages(1);
+      setInvitationStats({
+        total: 0,
+        sent: 0,
+        started: 0,
+        completed: 0,
+        failed: 0,
+      });
+    } finally {
+      setIsLoadingInvitations(false);
+    }
+  };
+
   // FIX-004: Auto-open creation view inline if requested via props
   useEffect(() => {
     if (autoOpenCreate) {
@@ -180,74 +295,14 @@ export default function Assessments({ jobs, onOpenCandidateView, onNavigateToJDC
   // Load all data in parallel on mount (faster than 3 separate useEffects)
   useEffect(() => {
     const loadAllData = async () => {
-      setIsLoading(true);
       setIsLoadingStats(true);
 
       // Run all API calls in parallel for faster loading
-      const [assessmentsResult, statsResult, quotaResult, topicsResult] = await Promise.allSettled([
-        assessmentService.list({ page_size: 100 }),
+      const [statsResult, quotaResult, topicsResult] = await Promise.allSettled([
         assessmentService.getStats(),
         api.get('/usage/quota-status'),
         api.get('/assessments/settings/topics'),
       ]);
-
-      // Process assessments
-      if (assessmentsResult.status === 'fulfilled' && assessmentsResult.value?.items?.length > 0) {
-        const mapped = assessmentsResult.value.items.map((a: any, index: number) => {
-          // Normalize status to lowercase for consistent comparison
-          const rawStatus = (a.status || 'draft').toLowerCase();
-          // Use short_id from backend (persistent) or generate fallback
-          const shortId = a.short_id || `AS-${String(a.sequence_number || index + 1).padStart(3, '0')}`;
-          return {
-          id: a.id,
-          short_id: shortId,
-          sequence_number: a.sequence_number,
-          title: a.title,
-          description: a.description,
-          type: a.technical_enabled ? 'Technical' : a.hr_enabled ? 'Behavioral' : 'Aptitude',
-          duration: `${a.duration_minutes} min`,
-          duration_minutes: a.duration_minutes,
-          questions: (a.hr_enabled ? 10 : 0) + (a.technical_enabled ? 10 : 0) + (a.coding_enabled ? 5 : 0),
-          candidates: a.invitations_count || 0,
-          invitations_count: a.invitations_count || 0,
-          completed_count: a.completed_count || 0,
-          passed_count: a.passed_count || 0,
-          average_score: a.average_score,
-          pass_rate: a.pass_rate,
-          status: rawStatus === 'published' ? 'Active' : rawStatus === 'closed' ? 'Completed' : rawStatus === 'archived' ? 'Archived' : 'Draft',
-          passRate: a.completed_count > 0 ? `${Math.round((a.passed_count / a.completed_count) * 100)}%` : 'N/A',
-          created: a.created_at?.split('T')[0] || new Date().toISOString().split('T')[0],
-          created_at: a.created_at,
-          created_by_name: a.created_by_name || 'System',
-          version: a.version || 1,
-          jd_id: a.jd_id,
-          jd_short_id: a.jd_short_id,
-          jd_version: a.jd_version,
-          job: { title: a.jd_title || 'General Assessment', department: 'Engineering', version: a.jd_version },
-          // Section configuration for detail view
-          hr_enabled: a.hr_enabled,
-          hr_percentage: a.hr_percentage,
-          hr_topics: a.hr_topics,
-          technical_enabled: a.technical_enabled,
-          technical_percentage: a.technical_percentage,
-          technical_topics: a.technical_topics,
-          coding_enabled: a.coding_enabled,
-          coding_percentage: a.coding_percentage,
-          coding_topics: a.coding_topics,
-          coding_languages: a.coding_languages,
-          proctoring_enabled: a.proctoring_enabled,
-          // Analytics data
-          average_time_seconds: a.average_time_seconds,
-          hr_score: a.hr_score,
-          technical_score: a.technical_score,
-          coding_score: a.coding_score,
-        };
-        });
-        setApiAssessments(mapped);
-        console.log('[TalentFlow] Loaded', mapped.length, 'assessments from API');
-      } else if (assessmentsResult.status === 'rejected') {
-        console.log('[TalentFlow] Failed to load assessments:', assessmentsResult.reason);
-      }
 
       // Process stats
       if (statsResult.status === 'fulfilled') {
@@ -345,12 +400,27 @@ export default function Assessments({ jobs, onOpenCandidateView, onNavigateToJDC
         console.log('[TalentFlow] Failed to load topic settings:', topicsResult.reason);
       }
 
-      setIsLoading(false);
       setIsLoadingStats(false);
     };
 
     loadAllData();
   }, []);
+
+  useEffect(() => {
+    if (activeTab === 'audit' || activeTab === 'consent' || activeTab === 'settings') {
+      return;
+    }
+    loadAssessmentsPage(assessmentCurrentPage);
+  }, [activeTab, preSelectedJdId, assessmentCurrentPage]);
+
+  useEffect(() => {
+    setAssessmentCurrentPage(1);
+  }, [activeTab, preSelectedJdId]);
+
+  useEffect(() => {
+    if (!showTrackInvitesModal || !selectedAssessmentForTracking) return;
+    loadTrackingInvitations(selectedAssessmentForTracking, trackingCurrentPage);
+  }, [showTrackInvitesModal, selectedAssessmentForTracking, trackingCurrentPage]);
 
   // Load settings data when settings tab is active
   useEffect(() => {
@@ -555,66 +625,12 @@ export default function Assessments({ jobs, onOpenCandidateView, onNavigateToJDC
 
   // Reload assessments from API
   const reloadAssessments = async () => {
-    setIsLoading(true);
     try {
-      // Filter by JD if preSelectedJdId is provided
-      const filters: any = { page_size: 100 };
-      if (preSelectedJdId) {
-        filters.jd_id = preSelectedJdId;
-      }
-      const response = await assessmentService.list(filters);
-      if (response?.items?.length >= 0) {
-        const mapped = response.items.map((a: any) => {
-          // Normalize status to lowercase for consistent comparison
-          const rawStatus = (a.status || 'draft').toLowerCase();
-          return {
-          id: a.id,
-          title: a.title,
-          description: a.description,
-          type: a.technical_enabled ? 'Technical' : a.hr_enabled ? 'Behavioral' : 'Aptitude',
-          duration: `${a.duration_minutes} min`,
-          duration_minutes: a.duration_minutes,
-          questions: (a.hr_enabled ? 10 : 0) + (a.technical_enabled ? 10 : 0) + (a.coding_enabled ? 5 : 0),
-          candidates: a.invitations_count || 0,
-          invitations_count: a.invitations_count || 0,
-          completed_count: a.completed_count || 0,
-          passed_count: a.passed_count || 0,
-          average_score: a.average_score,
-          pass_rate: a.pass_rate,
-          status: rawStatus === 'published' ? 'Active' : rawStatus === 'closed' ? 'Completed' : rawStatus === 'archived' ? 'Archived' : 'Draft',
-          passRate: a.completed_count > 0 ? `${Math.round((a.passed_count / a.completed_count) * 100)}%` : 'N/A',
-          created: a.created_at?.split('T')[0] || new Date().toISOString().split('T')[0],
-          jd_version: a.jd_version,
-          job: { title: a.jd_title || 'General Assessment', department: 'Engineering', version: a.jd_version },
-          // Section configuration for detail view
-          hr_enabled: a.hr_enabled,
-          hr_percentage: a.hr_percentage,
-          hr_topics: a.hr_topics,
-          technical_enabled: a.technical_enabled,
-          technical_percentage: a.technical_percentage,
-          technical_topics: a.technical_topics,
-          coding_enabled: a.coding_enabled,
-          coding_percentage: a.coding_percentage,
-          coding_topics: a.coding_topics,
-          coding_languages: a.coding_languages,
-          proctoring_enabled: a.proctoring_enabled,
-          // Analytics data
-          average_time_seconds: a.average_time_seconds,
-          hr_score: a.hr_score,
-          technical_score: a.technical_score,
-          coding_score: a.coding_score,
-        };
-        });
-        setApiAssessments(mapped);
-      } else {
-        setApiAssessments([]);
-      }
+      await loadAssessmentsPage(assessmentCurrentPage);
       // Also reload stats and quota
       await Promise.all([reloadStats(), reloadQuota()]);
     } catch (error) {
       console.log('[TalentFlow] Failed to reload assessments:', error);
-    } finally {
-      setIsLoading(false);
     }
   };
 
@@ -655,6 +671,14 @@ export default function Assessments({ jobs, onOpenCandidateView, onNavigateToJDC
 
   // Delete assessment via API
   const handleDeleteAssessment = async (assessmentId: string) => {
+    // Find the assessment to check if candidates have started
+    const assessment = assessments.find((a: any) => a.id === assessmentId);
+    if (assessment && (assessment.completed_count > 0 || assessment.invitations_count > 0)) {
+      toast.error('Cannot delete — candidates have already been invited to this assessment');
+      setOpenMenuId(null);
+      return;
+    }
+
     if (!await dialog.confirm({ title: 'Delete Assessment', message: 'Delete this assessment permanently? This action cannot be undone.', variant: 'error', confirmText: 'Delete' })) return;
 
     try {
@@ -736,44 +760,49 @@ export default function Assessments({ jobs, onOpenCandidateView, onNavigateToJDC
   const handleTrackInvites = async (assessment: any) => {
     setSelectedAssessmentForTracking(assessment);
     setShowTrackInvitesModal(true);
-    setIsLoadingInvitations(true);
-
-    try {
-      const response = await assessmentService.listInvitations(assessment.id, { page_size: 100 });
-      const invitations = response.items || [];
-      setTrackingInvitations(invitations);
-
-      // Calculate stats
-      const stats = {
-        total: invitations.length,
-        sent: invitations.filter((inv: any) => inv.status === 'sent' || inv.status === 'pending').length,
-        started: invitations.filter((inv: any) => inv.status === 'in_progress' || inv.started_at).length,
-        completed: invitations.filter((inv: any) => inv.status === 'completed').length,
-        failed: invitations.filter((inv: any) => inv.status === 'expired' || inv.status === 'failed').length,
-      };
-      setInvitationStats(stats);
-    } catch (error) {
-      console.error('Failed to load invitations:', error);
-      setTrackingInvitations([]);
-    } finally {
-      setIsLoadingInvitations(false);
-    }
+    setTrackingCurrentPage(1);
   };
 
-  // Resend invitation
+  const isValidInviteEmail = (email: string) =>
+    /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email.trim());
+
+  // Resend invitation to same candidate (uses resend endpoint, not invite — preserves same invitation record)
   const handleResendInvitation = async (invitation: any) => {
     try {
-      // Re-invite the candidate
-      await assessmentService.invite(selectedAssessmentForTracking.id, {
-        candidate_name: invitation.candidate_name,
-        candidate_email: invitation.candidate_email,
-      });
+      await api.post(
+        `/assessments/${selectedAssessmentForTracking.id}/invitations/${invitation.id}/resend`
+      );
       toast.success('Invitation resent successfully!');
-      // Reload invitations
-      handleTrackInvites(selectedAssessmentForTracking);
+      await loadTrackingInvitations(selectedAssessmentForTracking, trackingCurrentPage);
     } catch (error) {
       console.error('Failed to resend invitation:', error);
       toast.error('Failed to resend invitation. Please try again.');
+    }
+  };
+
+  // Change email and resend for bounced invitations
+  const handleUpdateEmail = async (invitation: any) => {
+    if (!isValidInviteEmail(newEmailValue)) return;
+    setIsSendingChangeEmail(true);
+    try {
+      await api.patch(
+        `/assessments/${selectedAssessmentForTracking.id}/invitations/${invitation.id}/update-email`,
+        { new_email: newEmailValue.trim() }
+      );
+      setEditingEmailId(null);
+      setNewEmailValue('');
+      toast.success('Email updated and invitation resent!');
+      await loadTrackingInvitations(selectedAssessmentForTracking, trackingCurrentPage);
+    } catch (error: any) {
+      console.error('Failed to update email:', error);
+      const msg =
+        error?.response?.data?.detail?.message ||
+        error?.response?.data?.message ||
+        (typeof error?.response?.data?.detail === 'string' ? error.response.data.detail : null) ||
+        'Failed to update email. Please try again.';
+      toast.error(msg);
+    } finally {
+      setIsSendingChangeEmail(false);
     }
   };
 
@@ -786,6 +815,7 @@ export default function Assessments({ jobs, onOpenCandidateView, onNavigateToJDC
         onCreateNewJD={onNavigateToJDCreation}
         topicSettings={topicSettings}
         preSelectedJobId={preSelectedJdId}
+        proctoringSettings={proctoringSettings}
       />
     );
   }
@@ -804,6 +834,8 @@ export default function Assessments({ jobs, onOpenCandidateView, onNavigateToJDC
         assessmentId={selectedAssessmentForResults.id}
         assessmentTitle={selectedAssessmentForResults.title}
         jdTitle={selectedAssessmentForResults.job?.title}
+        canDownloadPDF={canDownloadAssessmentPDF}
+        canBatchDownload={canBatchDownloadAssessmentPDF}
       />
     );
   }
@@ -878,15 +910,8 @@ export default function Assessments({ jobs, onOpenCandidateView, onNavigateToJDC
             onSave={async (updatedAssessment) => {
               await reloadAssessments();
               // Update the selected assessment for details view with fresh data
-              const freshAssessments = await assessmentService.list({ page_size: 100 });
-              const updated = freshAssessments.items.find((a: any) => a.id === selectedAssessmentForDetails.id);
-              if (updated) {
-                const rawStatus = (updated.status || 'draft').toLowerCase();
-                setSelectedAssessmentForDetails({
-                  ...updated,
-                  status: rawStatus === 'published' ? 'Active' : rawStatus === 'closed' ? 'Completed' : rawStatus === 'archived' ? 'Archived' : 'Draft',
-                });
-              }
+              const updated = await assessmentService.get(selectedAssessmentForDetails.id);
+              setSelectedAssessmentForDetails(mapAssessmentFromApi(updated, 0));
             }}
           />
         )}
@@ -902,6 +927,12 @@ export default function Assessments({ jobs, onOpenCandidateView, onNavigateToJDC
     if (activeTab === 'archived') return assessment.status === 'Archived';
     return true;
   });
+  const assessmentPaginationVisible = !['audit', 'consent', 'settings'].includes(activeTab) && assessmentTotalPages > 1;
+  const assessmentStartIndex = assessmentTotalItems === 0 ? 0 : (assessmentCurrentPage - 1) * ASSESSMENTS_PAGE_SIZE + 1;
+  const assessmentEndIndex = Math.min(assessmentCurrentPage * ASSESSMENTS_PAGE_SIZE, assessmentTotalItems);
+  const trackingPaginationVisible = trackingTotalPages > 1;
+  const trackingStartIndex = trackingTotalItems === 0 ? 0 : (trackingCurrentPage - 1) * INVITATIONS_PAGE_SIZE + 1;
+  const trackingEndIndex = Math.min(trackingCurrentPage * INVITATIONS_PAGE_SIZE, trackingTotalItems);
 
   return (
     <div className="flex-1 p-4 sm:p-6 lg:p-8 overflow-y-auto">
@@ -1011,21 +1042,21 @@ export default function Assessments({ jobs, onOpenCandidateView, onNavigateToJDC
 
         {/* Low Quota Warning Banner */}
         {!isUnlimited && availableUnits !== null && availableUnits > 0 && availableUnits <= 3 && (
-          <div className="mb-4 sm:mb-6 bg-gray-100 border-2 border-gray-300 rounded-lg p-3 sm:p-4">
+          <div className="mb-4 sm:mb-6 bg-amber-50 border border-amber-300 rounded-lg p-3 sm:p-4">
             <div className="flex flex-col sm:flex-row items-start gap-3">
-              <div className="w-10 h-10 rounded-full bg-gray-200 flex items-center justify-center flex-shrink-0">
-                <AlertTriangle className="w-5 h-5 text-gray-700" />
+              <div className="w-9 h-9 rounded-full bg-amber-100 flex items-center justify-center flex-shrink-0">
+                <AlertTriangle className="w-4 h-4 text-amber-600" />
               </div>
               <div className="flex-1">
-                <h3 className="text-sm font-semibold text-orange-900 mb-1">Low Assessment Quota</h3>
-                <p className="text-sm text-orange-800">
-                  You have only <span className="font-bold">{availableUnits}</span> assessment unit{availableUnits !== 1 ? 's' : ''} remaining out of {totalUnits}.
+                <h3 className="text-sm font-semibold text-amber-800 mb-0.5">Low Assessment Quota</h3>
+                <p className="text-sm text-amber-700">
+                  You have only <span className="font-semibold">{availableUnits}</span> assessment unit{availableUnits !== 1 ? 's' : ''} remaining out of {totalUnits}.
                   {' '}Consider purchasing add-on credits to avoid interruptions.
                 </p>
               </div>
               <button
                 onClick={() => window.location.href = '/subscription/usage-quotas'}
-                className="px-4 py-2 bg-orange-600 text-white rounded-lg text-sm font-medium hover:bg-orange-700 transition-colors"
+                className="px-4 py-2 bg-amber-600 text-white rounded-lg text-sm font-medium hover:bg-amber-700 transition-colors flex-shrink-0"
               >
                 Add Credits
               </button>
@@ -1035,20 +1066,20 @@ export default function Assessments({ jobs, onOpenCandidateView, onNavigateToJDC
 
         {/* Quota Exhausted Banner — only show when units were actually consumed */}
         {!isUnlimited && availableUnits !== null && availableUnits <= 0 && stats.units_consumed > 0 && (
-          <div className="mb-4 sm:mb-6 bg-red-50 border-2 border-red-300 rounded-lg p-3 sm:p-4">
+          <div className="mb-4 sm:mb-6 bg-red-50 border border-red-300 rounded-lg p-3 sm:p-4">
             <div className="flex flex-col sm:flex-row items-start gap-3">
-              <div className="w-10 h-10 rounded-full bg-red-200 flex items-center justify-center flex-shrink-0">
-                <Lock className="w-5 h-5 text-red-700" />
+              <div className="w-9 h-9 rounded-full bg-red-100 flex items-center justify-center flex-shrink-0">
+                <Lock className="w-4 h-4 text-red-600" />
               </div>
               <div className="flex-1">
-                <h3 className="text-sm font-semibold text-red-900 mb-1">Assessment Quota Exhausted</h3>
-                <p className="text-sm text-red-800">
+                <h3 className="text-sm font-semibold text-red-800 mb-0.5">Assessment Quota Exhausted</h3>
+                <p className="text-sm text-red-700">
                   You have used all {totalUnits} assessment units in your current plan. Purchase add-on credits or upgrade your plan to create more assessments.
                 </p>
               </div>
               <button
                 onClick={() => window.location.href = '/subscription/usage-quotas'}
-                className="px-4 py-2 bg-red-600 text-white rounded-lg text-sm font-medium hover:bg-red-700 transition-colors flex items-center gap-2"
+                className="px-4 py-2 bg-red-600 text-white rounded-lg text-sm font-medium hover:bg-red-700 transition-colors flex items-center gap-2 flex-shrink-0"
               >
                 <Plus className="w-4 h-4" />
                 Add Credits
@@ -1190,7 +1221,7 @@ export default function Assessments({ jobs, onOpenCandidateView, onNavigateToJDC
                 >
                   Draft
                 </button>
-                <button
+                {/* <button
                   onClick={() => setActiveTab('completed')}
                   className={`py-3 sm:py-4 text-xs sm:text-sm border-b-2 transition-colors whitespace-nowrap ${
                     activeTab === 'completed'
@@ -1199,7 +1230,7 @@ export default function Assessments({ jobs, onOpenCandidateView, onNavigateToJDC
                   }`}
                 >
                   Completed
-                </button>
+                </button> */}
                 {isTenantAdmin && (
                   <>
                     <button
@@ -1228,7 +1259,7 @@ export default function Assessments({ jobs, onOpenCandidateView, onNavigateToJDC
                     </button>
                   </>
                 )}
-                <button
+                {/* <button
                   onClick={() => setActiveTab('archived')}
                   className={`py-3 sm:py-4 text-xs sm:text-sm border-b-2 transition-colors whitespace-nowrap ${
                     activeTab === 'archived'
@@ -1237,7 +1268,7 @@ export default function Assessments({ jobs, onOpenCandidateView, onNavigateToJDC
                   }`}
                 >
                   Archived
-                </button>
+                </button> */}
                 <button
                   onClick={() => setActiveTab('settings')}
                   className={`py-3 sm:py-4 text-xs sm:text-sm border-b-2 transition-colors flex items-center gap-1.5 whitespace-nowrap ${
@@ -1285,7 +1316,7 @@ export default function Assessments({ jobs, onOpenCandidateView, onNavigateToJDC
               <AssessmentAuditTrail />
             ) : activeTab === 'consent' ? (
               /* Consent Logs Tab */
-              <ConsentLogs />
+              <ConsentLogs defaultFeature="ASSESSMENT" />
             ) : activeTab === 'settings' ? (
               /* Settings Tab with Sub-tabs */
               <div className="space-y-6">
@@ -1877,30 +1908,15 @@ export default function Assessments({ jobs, onOpenCandidateView, onNavigateToJDC
                     className="p-4 sm:p-5 border border-gray-200 rounded-lg hover:border-gray-300 hover:shadow-md transition-all bg-white cursor-pointer"
                   >
                     {/* Grid Card Header */}
-                    <div className="flex items-start justify-between mb-3">
+                    <div className="flex items-start mb-3">
                       <div className="w-10 h-10 rounded-lg bg-gray-50 flex items-center justify-center flex-shrink-0">
                         <FileText className="w-5 h-5 text-gray-700" />
                       </div>
-                      <span
-                        className={`px-2.5 py-1 rounded-full text-xs ${
-                          assessment.status === 'Active'
-                            ? 'bg-gray-700 text-white'
-                            : assessment.status === 'Draft'
-                            ? 'bg-gray-200 text-gray-600'
-                            : assessment.status === 'Archived'
-                            ? 'bg-gray-400 text-white'
-                            : assessment.status === 'Completed'
-                            ? 'bg-gray-600 text-white'
-                            : 'bg-gray-100 text-gray-700'
-                        }`}
-                      >
-                        {assessment.status}
-                      </span>
                     </div>
 
                     {/* Grid Card Title */}
                     <div className="mb-3">
-                      {/* Line 1: AS-022 SQL Developer - Assessment V1 */}
+                      {/* Line 1: AS-022 SQL Developer - Assessment V1 [AI] [Active] */}
                       <div className="flex items-center gap-2 mb-1.5 flex-wrap">
                         <span className="inline-flex items-center px-2.5 py-1 bg-gray-800 text-white rounded text-xs font-semibold">
                           {assessment.short_id}
@@ -1915,6 +1931,21 @@ export default function Assessments({ jobs, onOpenCandidateView, onNavigateToJDC
                             AI
                           </span>
                         )}
+                        <span
+                          className={`px-2.5 py-0.5 rounded-full text-xs font-medium whitespace-nowrap ${
+                            assessment.status === 'Active'
+                              ? 'bg-emerald-100 text-emerald-700'
+                              : assessment.status === 'Draft'
+                              ? 'bg-amber-100 text-amber-700'
+                              : assessment.status === 'Archived'
+                              ? 'bg-orange-100 text-orange-700'
+                              : assessment.status === 'Completed'
+                              ? 'bg-blue-100 text-blue-700'
+                              : 'bg-gray-100 text-gray-700'
+                          }`}
+                        >
+                          {assessment.status}
+                        </span>
                       </div>
 
                       {/* Line 2: JD-025 SQL Developer <jdversion> */}
@@ -1937,11 +1968,11 @@ export default function Assessments({ jobs, onOpenCandidateView, onNavigateToJDC
                         )}
                         {assessment.created_at && (
                           <span className={assessment.created_by_name ? " ml-1" : ""}>
-                            {assessment.created_by_name ? "• " : ""}Created: {formatDateOnlyIST(assessment.created_at)}
+                            {assessment.created_by_name ? "• " : ""}Created: {formatISTDate(assessment.created_at)}
                           </span>
                         )}
                         {assessment.updated_at && (
-                          <span className="block">Last Updated: {formatDateOnlyIST(assessment.updated_at)}</span>
+                          <span className="block">Last Updated: {formatISTDate(assessment.updated_at)}</span>
                         )}
                       </div>
 
@@ -2039,6 +2070,7 @@ export default function Assessments({ jobs, onOpenCandidateView, onNavigateToJDC
                             <Eye className="w-3.5 h-3.5 sm:w-4 sm:h-4 text-gray-600 flex-shrink-0" />
                             Preview
                           </button>
+                          {canCreateAssessment && (
                           <button
                             onClick={async () => {
                               if (assessment.status === 'Draft') {
@@ -2085,8 +2117,9 @@ export default function Assessments({ jobs, onOpenCandidateView, onNavigateToJDC
                             <Link2 className="w-3.5 h-3.5 sm:w-4 sm:h-4 flex-shrink-0" />
                             Copy Link
                           </button>
+                          )}
                           <div className="border-t border-gray-100 my-1"></div>
-                          {assessment.status !== 'Completed' && (
+                          {canUpdateAssessment && assessment.status !== 'Completed' && (
                             <button
                               onClick={() => handleCompleteAssessment(assessment.id)}
                               className="w-full px-2.5 sm:px-3 py-2 text-left text-xs sm:text-sm text-gray-700 hover:bg-gray-50 flex items-center gap-2 sm:gap-2.5"
@@ -2114,27 +2147,36 @@ export default function Assessments({ jobs, onOpenCandidateView, onNavigateToJDC
                             <Archive className="w-3.5 h-3.5 sm:w-4 sm:h-4 text-gray-600 flex-shrink-0" />
                             Archive
                           </button>
-                          {(hasPermission('canDeleteAssessments') || isTenantAdmin) && (
-                            <button
-                              onClick={() => {
-                                if (!canDeleteAssessment) {
-                                  toast.error('You do not have permission to delete assessments');
-                                  return;
-                                }
-                                handleDeleteAssessment(assessment.id);
-                              }}
-                              disabled={!canDeleteAssessment}
-                              title={!canDeleteAssessment ? 'You do not have permission to delete assessments' : ''}
-                              className={`w-full px-2.5 sm:px-3 py-2 text-left text-xs sm:text-sm flex items-center gap-2 sm:gap-2.5 ${
-                                !canDeleteAssessment
-                                  ? 'text-gray-400 cursor-not-allowed opacity-60'
-                                  : 'text-red-600 hover:bg-red-50'
-                              }`}
-                            >
-                              <Trash2 className="w-3.5 h-3.5 sm:w-4 sm:h-4 flex-shrink-0" />
-                              Delete
-                            </button>
-                          )}
+                          {(hasPermission('canDeleteAssessments') || isTenantAdmin) && (() => {
+                            const hasCandidates = assessment.invitations_count > 0;
+                            const isDisabled = !canDeleteAssessment || hasCandidates;
+                            const disabledReason = !canDeleteAssessment
+                              ? 'You do not have permission to delete assessments'
+                              : hasCandidates
+                                ? 'Cannot delete — candidates have already been invited to this assessment'
+                                : '';
+                            return (
+                              <button
+                                onClick={() => {
+                                  if (isDisabled) {
+                                    toast.error(disabledReason);
+                                    return;
+                                  }
+                                  handleDeleteAssessment(assessment.id);
+                                }}
+                                disabled={isDisabled}
+                                title={disabledReason}
+                                className={`w-full px-2.5 sm:px-3 py-2 text-left text-xs sm:text-sm flex items-center gap-2 sm:gap-2.5 ${
+                                  isDisabled
+                                    ? 'text-gray-400 cursor-not-allowed opacity-60'
+                                    : 'text-red-600 hover:bg-red-50'
+                                }`}
+                              >
+                                <Trash2 className="w-3.5 h-3.5 sm:w-4 sm:h-4 flex-shrink-0" />
+                                Delete
+                              </button>
+                            );
+                          })()}
                         </div>
                       </>
                     )}
@@ -2183,6 +2225,23 @@ export default function Assessments({ jobs, onOpenCandidateView, onNavigateToJDC
                                 AI
                               </span>
                             )}
+                            <span
+                              className={`px-2.5 py-0.5 rounded-full text-xs font-medium whitespace-nowrap ${
+                                assessment.status === 'Active'
+                                  ? 'bg-emerald-100 text-emerald-700'
+                                  : assessment.status === 'Draft'
+                                  ? 'bg-amber-100 text-amber-700'
+                                  : assessment.status === 'Archived'
+                                  ? 'bg-orange-100 text-orange-700'
+                                  : assessment.status === 'Completed'
+                                  ? 'bg-blue-100 text-blue-700'
+                                  : assessment.status === 'Paused'
+                                  ? 'bg-gray-200 text-gray-600'
+                                  : 'bg-gray-100 text-gray-700'
+                              }`}
+                            >
+                              {assessment.status}
+                            </span>
                           </div>
 
                           {/* Line 2: JD-025 SQL Developer <jdversion> */}
@@ -2205,11 +2264,11 @@ export default function Assessments({ jobs, onOpenCandidateView, onNavigateToJDC
                             )}
                             {assessment.created_at && (
                               <span className={assessment.created_by_name ? " ml-1" : ""}>
-                                {assessment.created_by_name ? "• " : ""}Created: {formatDateOnlyIST(assessment.created_at)} at {formatTimeIST(assessment.created_at)}
+                                {assessment.created_by_name ? "• " : ""}Created: {formatISTDate(assessment.created_at)} at {formatISTTime(assessment.created_at)}
                               </span>
                             )}
                             {assessment.updated_at && (
-                              <span className="ml-2">Last Updated: {formatDateOnlyIST(assessment.updated_at)} at {formatTimeIST(assessment.updated_at)}</span>
+                              <span className="ml-2">Last Updated: {formatISTDate(assessment.updated_at)} at {formatISTTime(assessment.updated_at)}</span>
                             )}
                           </div>
 
@@ -2275,27 +2334,8 @@ export default function Assessments({ jobs, onOpenCandidateView, onNavigateToJDC
                           </button>
                         </div>
 
-                        {/* Status Badge + Three Dots - always grouped together */}
+                        {/* Three Dots Menu group */}
                         <div className="flex items-center gap-1.5 flex-shrink-0 ml-auto">
-                          {/* Status Badge */}
-                          <span
-                            className={`px-2.5 py-1 rounded-full text-xs whitespace-nowrap ${
-                              assessment.status === 'Active'
-                                ? 'bg-gray-700 text-white'
-                                : assessment.status === 'Draft'
-                                ? 'bg-gray-200 text-gray-600'
-                                : assessment.status === 'Archived'
-                                ? 'bg-gray-400 text-white'
-                                : assessment.status === 'Completed'
-                                ? 'bg-gray-600 text-white'
-                                : assessment.status === 'Paused'
-                                ? 'bg-gray-300 text-gray-700'
-                                : 'bg-gray-100 text-gray-700'
-                            }`}
-                          >
-                            {assessment.status}
-                          </span>
-
                           {/* Three Dots Menu */}
                           <div className="relative">
                             <button
@@ -2350,6 +2390,7 @@ export default function Assessments({ jobs, onOpenCandidateView, onNavigateToJDC
                                   <Eye className="w-3.5 h-3.5 sm:w-4 sm:h-4 text-gray-600 flex-shrink-0" />
                                   Preview
                                 </button>
+                                {canCreateAssessment && (
                                 <button
                                   onClick={async () => {
                                     if (assessment.status === 'Draft') {
@@ -2396,6 +2437,8 @@ export default function Assessments({ jobs, onOpenCandidateView, onNavigateToJDC
                                   <Link2 className="w-3.5 h-3.5 sm:w-4 sm:h-4 flex-shrink-0" />
                                   Copy Link
                                 </button>
+                                )}
+                                {canCreateAssessment && (
                                 <button
                                   onClick={async () => {
                                     try {
@@ -2415,8 +2458,9 @@ export default function Assessments({ jobs, onOpenCandidateView, onNavigateToJDC
                                   <Copy className="w-3.5 h-3.5 sm:w-4 sm:h-4 text-gray-600 flex-shrink-0" />
                                   Duplicate
                                 </button>
+                                )}
                                 <div className="border-t border-gray-100 my-1"></div>
-                                {assessment.status !== 'Active' && (
+                                {canUpdateAssessment && assessment.status !== 'Active' && (
                                   <button
                                     onClick={() => handleActivateAssessment(assessment.id)}
                                     className="w-full px-2.5 sm:px-3 py-2 text-left text-xs sm:text-sm text-gray-700 hover:bg-gray-50 flex items-center gap-2 sm:gap-2.5"
@@ -2425,7 +2469,7 @@ export default function Assessments({ jobs, onOpenCandidateView, onNavigateToJDC
                                     Activate
                                   </button>
                                 )}
-                                {assessment.status === 'Active' && (
+                                {canUpdateAssessment && assessment.status === 'Active' && (
                                   <button
                                     onClick={() => handleCompleteAssessment(assessment.id)}
                                     className="w-full px-2.5 sm:px-3 py-2 text-left text-xs sm:text-sm text-gray-700 hover:bg-gray-50 flex items-center gap-2 sm:gap-2.5"
@@ -2454,27 +2498,36 @@ export default function Assessments({ jobs, onOpenCandidateView, onNavigateToJDC
                                   Archive
                                 </button>
                                 <div className="border-t border-gray-100 my-1"></div>
-                                {(hasPermission('canDeleteAssessments') || isTenantAdmin) && (
-                                  <button
-                                    onClick={() => {
-                                      if (!canDeleteAssessment) {
-                                        toast.error('You do not have permission to delete assessments');
-                                        return;
-                                      }
-                                      handleDeleteAssessment(assessment.id);
-                                    }}
-                                    disabled={!canDeleteAssessment}
-                                    title={!canDeleteAssessment ? 'You do not have permission to delete assessments' : ''}
-                                    className={`w-full px-2.5 sm:px-3 py-2 text-left text-xs sm:text-sm flex items-center gap-2 sm:gap-2.5 ${
-                                      !canDeleteAssessment
-                                        ? 'text-gray-400 cursor-not-allowed opacity-60'
-                                        : 'text-red-600 hover:bg-red-50'
-                                    }`}
-                                  >
-                                    <Trash2 className="w-3.5 h-3.5 sm:w-4 sm:h-4 flex-shrink-0" />
-                                    Delete
-                                  </button>
-                                )}
+                                {(hasPermission('canDeleteAssessments') || isTenantAdmin) && (() => {
+                                  const hasCandidates = assessment.invitations_count > 0;
+                                  const isDisabled = !canDeleteAssessment || hasCandidates;
+                                  const disabledReason = !canDeleteAssessment
+                                    ? 'You do not have permission to delete assessments'
+                                    : hasCandidates
+                                      ? 'Cannot delete — candidates have already been invited to this assessment'
+                                      : '';
+                                  return (
+                                    <button
+                                      onClick={() => {
+                                        if (isDisabled) {
+                                          toast.error(disabledReason);
+                                          return;
+                                        }
+                                        handleDeleteAssessment(assessment.id);
+                                      }}
+                                      disabled={isDisabled}
+                                      title={disabledReason}
+                                      className={`w-full px-2.5 sm:px-3 py-2 text-left text-xs sm:text-sm flex items-center gap-2 sm:gap-2.5 ${
+                                        isDisabled
+                                          ? 'text-gray-400 cursor-not-allowed opacity-60'
+                                          : 'text-red-600 hover:bg-red-50'
+                                      }`}
+                                    >
+                                      <Trash2 className="w-3.5 h-3.5 sm:w-4 sm:h-4 flex-shrink-0" />
+                                      Delete
+                                    </button>
+                                  );
+                                })()}
                               </div>
                             </>
                           )}
@@ -2484,6 +2537,47 @@ export default function Assessments({ jobs, onOpenCandidateView, onNavigateToJDC
                     </div>
                   </div>
                 ))}
+              </div>
+            )}
+
+            {assessmentPaginationVisible && (
+              <div className="mt-6 flex flex-col gap-3 border-t border-gray-200 pt-4 sm:flex-row sm:items-center sm:justify-between">
+                <p className="text-sm text-gray-500">
+                  Showing <strong>{assessmentStartIndex}</strong> to <strong>{assessmentEndIndex}</strong> of <strong>{assessmentTotalItems}</strong> assessments
+                </p>
+                <div className="flex items-center gap-2">
+                  <button
+                    onClick={() => setAssessmentCurrentPage(1)}
+                    disabled={assessmentCurrentPage === 1}
+                    className="px-3 py-1.5 text-sm border border-gray-300 rounded-lg disabled:opacity-50 disabled:cursor-not-allowed hover:bg-gray-50"
+                  >
+                    First
+                  </button>
+                  <button
+                    onClick={() => setAssessmentCurrentPage(assessmentCurrentPage - 1)}
+                    disabled={assessmentCurrentPage === 1}
+                    className="px-3 py-1.5 text-sm border border-gray-300 rounded-lg disabled:opacity-50 disabled:cursor-not-allowed hover:bg-gray-50"
+                  >
+                    Prev
+                  </button>
+                  <span className="px-3 py-1.5 text-sm text-gray-600">
+                    Page {assessmentCurrentPage} of {assessmentTotalPages}
+                  </span>
+                  <button
+                    onClick={() => setAssessmentCurrentPage(assessmentCurrentPage + 1)}
+                    disabled={assessmentCurrentPage === assessmentTotalPages}
+                    className="px-3 py-1.5 text-sm border border-gray-300 rounded-lg disabled:opacity-50 disabled:cursor-not-allowed hover:bg-gray-50"
+                  >
+                    Next
+                  </button>
+                  <button
+                    onClick={() => setAssessmentCurrentPage(assessmentTotalPages)}
+                    disabled={assessmentCurrentPage === assessmentTotalPages}
+                    className="px-3 py-1.5 text-sm border border-gray-300 rounded-lg disabled:opacity-50 disabled:cursor-not-allowed hover:bg-gray-50"
+                  >
+                    Last
+                  </button>
+                </div>
               </div>
             )}
           </div>
@@ -2547,11 +2641,7 @@ export default function Assessments({ jobs, onOpenCandidateView, onNavigateToJDC
                 <p className="text-sm text-gray-500 mt-0.5">{selectedAssessmentForTracking.title}</p>
               </div>
               <button
-                onClick={() => {
-                  setShowTrackInvitesModal(false);
-                  setSelectedAssessmentForTracking(null);
-                  setTrackingInvitations([]);
-                }}
+                onClick={closeTrackInvitesModal}
                 className="p-2 text-gray-400 hover:text-gray-600 hover:bg-gray-100 rounded-lg transition-colors"
               >
                 <X className="w-5 h-5" />
@@ -2634,36 +2724,35 @@ export default function Assessments({ jobs, onOpenCandidateView, onNavigateToJDC
                   <tbody className="divide-y divide-gray-100">
                     {trackingInvitations.map((invitation: any) => {
                       const getStatusBadge = (inv: any) => {
-                        // Status priority: completed > started > opened > sent > expired > failed > pending
-                        if (inv.status === 'completed') {
+                        const s = inv.status;
+                        if (s === 'completed' || inv.completed_at) {
                           return <span className="px-2 py-1 bg-green-100 text-green-700 rounded-full text-xs flex items-center gap-1"><CheckCircle className="w-3 h-3" /> Completed</span>;
                         }
-                        if (inv.status === 'started' || (inv.started_at && inv.status !== 'completed')) {
-                          return <span className="px-2 py-1 bg-yellow-100 text-yellow-700 rounded-full text-xs flex items-center gap-1"><Play className="w-3 h-3" /> Started</span>;
-                        }
-                        if (inv.status === 'opened') {
-                          return <span className="px-2 py-1 bg-purple-100 text-purple-700 rounded-full text-xs flex items-center gap-1"><Eye className="w-3 h-3" /> Link Opened</span>;
-                        }
-                        if (inv.status === 'sent' || inv.sent_at) {
-                          return <span className="px-2 py-1 bg-blue-100 text-blue-700 rounded-full text-xs flex items-center gap-1"><Mail className="w-3 h-3" /> Sent</span>;
-                        }
-                        if (inv.status === 'expired') {
-                          return <span className="px-2 py-1 bg-orange-100 text-orange-700 rounded-full text-xs flex items-center gap-1"><Clock className="w-3 h-3" /> Expired</span>;
-                        }
-                        if (inv.status === 'failed') {
+                        if (s === 'failed') {
                           return <span className="px-2 py-1 bg-red-100 text-red-700 rounded-full text-xs flex items-center gap-1"><X className="w-3 h-3" /> Failed</span>;
                         }
-                        if (inv.status === 'abandoned') {
+                        if (s === 'bounced' || inv.bounced_at) {
+                          return <span className="px-2 py-1 bg-red-100 text-red-700 rounded-full text-xs flex items-center gap-1"><RefreshCw className="w-3 h-3" /> Bounced</span>;
+                        }
+                        // Client-side expiry check: catch invitations where the DB status
+                        // hasn't been updated yet but expires_at has already passed.
+                        const notYetStarted = !inv.started_at && !inv.completed_at && s !== 'completed';
+                        if (s === 'expired' || (notYetStarted && inv.expires_at && new Date(inv.expires_at) < new Date())) {
+                          return <span className="px-2 py-1 bg-orange-100 text-orange-700 rounded-full text-xs flex items-center gap-1"><Clock className="w-3 h-3" /> Expired</span>;
+                        }
+                        if (s === 'abandoned') {
                           return <span className="px-2 py-1 bg-gray-100 text-gray-700 rounded-full text-xs flex items-center gap-1"><X className="w-3 h-3" /> Abandoned</span>;
                         }
-                        // Default: pending
+                        if (s === 'started' || inv.started_at) {
+                          return <span className="px-2 py-1 bg-yellow-100 text-yellow-700 rounded-full text-xs flex items-center gap-1"><Play className="w-3 h-3" /> Started</span>;
+                        }
+                        if (s === 'opened' || inv.opened_at) {
+                          return <span className="px-2 py-1 bg-purple-100 text-purple-700 rounded-full text-xs flex items-center gap-1"><Eye className="w-3 h-3" /> Link Opened</span>;
+                        }
+                        if (s === 'sent' || inv.sent_at) {
+                          return <span className="px-2 py-1 bg-blue-100 text-blue-700 rounded-full text-xs flex items-center gap-1"><Mail className="w-3 h-3" /> Sent</span>;
+                        }
                         return <span className="px-2 py-1 bg-gray-100 text-gray-600 rounded-full text-xs flex items-center gap-1"><Clock className="w-3 h-3" /> Pending</span>;
-                      };
-
-                      const formatDate = (dateStr: string | null) => {
-                        if (!dateStr) return null;
-                        const formatted = formatDateTimeIST(dateStr, { includeTime: true });
-                        return `${formatted} IST`;
                       };
 
                       const initials = invitation.candidate_name
@@ -2692,32 +2781,43 @@ export default function Assessments({ jobs, onOpenCandidateView, onNavigateToJDC
                             </div>
                           </td>
                           <td className="py-3 px-4">
-                            {getStatusBadge(invitation)}
+                            <div>
+                              {getStatusBadge(invitation)}
+                              {invitation.status === 'failed' && (
+                                <p className="text-xs text-red-500 mt-1">Incorrect Email</p>
+                              )}
+                            </div>
                           </td>
                           <td className="py-3 px-4 text-xs text-gray-500">
                             <div className="space-y-1">
                               {invitation.sent_at && (
                                 <div className="flex items-center gap-2">
                                   <Mail className="w-3 h-3 text-gray-500" />
-                                  <span>Sent: {formatDate(invitation.sent_at)}</span>
+                                  <span>Sent: {formatIST(invitation.sent_at)}</span>
+                                </div>
+                              )}
+                              {invitation.bounced_at && (
+                                <div className="flex items-center gap-2">
+                                  <RefreshCw className="w-3 h-3 text-red-500" />
+                                  <span className="text-red-600">Bounced: {formatIST(invitation.bounced_at)}</span>
                                 </div>
                               )}
                               {invitation.started_at && (
                                 <div className="flex items-center gap-2">
                                   <Play className="w-3 h-3 text-gray-500" />
-                                  <span>Started: {formatDate(invitation.started_at)}</span>
+                                  <span>Started: {formatIST(invitation.started_at)}</span>
                                 </div>
                               )}
                               {invitation.completed_at && (
                                 <div className="flex items-center gap-2">
                                   <CheckCircle className="w-3 h-3 text-gray-500" />
-                                  <span>Completed: {formatDate(invitation.completed_at)}</span>
+                                  <span>Completed: {formatIST(invitation.completed_at)}</span>
                                 </div>
                               )}
                               {!invitation.sent_at && !invitation.started_at && (
                                 <div className="flex items-center gap-2">
                                   <Clock className="w-3 h-3 text-gray-400" />
-                                  <span>Created: {formatDate(invitation.created_at)}</span>
+                                  <span>Created: {formatIST(invitation.created_at)}</span>
                                 </div>
                               )}
                             </div>
@@ -2771,7 +2871,7 @@ export default function Assessments({ jobs, onOpenCandidateView, onNavigateToJDC
                             )}
                           </td>
                           <td className="py-3 px-4">
-                            {invitation.status === 'completed' ? (
+                            {(invitation.status === 'completed' || invitation.completed_at) ? (
                               <button
                                 onClick={() => router.push(`/recruitment/assessments/${selectedAssessmentForTracking.id}/results`)}
                                 className="flex items-center gap-1 px-3 py-1.5 text-xs text-gray-700 hover:bg-gray-100 rounded-lg transition-colors"
@@ -2779,6 +2879,43 @@ export default function Assessments({ jobs, onOpenCandidateView, onNavigateToJDC
                                 <Eye className="w-3.5 h-3.5" />
                                 View Results
                               </button>
+                            ) : invitation.status === 'bounced' ? (
+                              editingEmailId === invitation.id ? (
+                                <div className="flex flex-col gap-1.5 min-w-[190px]">
+                                  <input
+                                    type="email"
+                                    value={newEmailValue}
+                                    onChange={e => setNewEmailValue(e.target.value)}
+                                    placeholder="new@email.com"
+                                    className="text-xs border border-gray-300 rounded px-2 py-1 focus:outline-none focus:ring-1 focus:ring-blue-400 w-full"
+                                    autoFocus
+                                  />
+                                  <div className="flex gap-1">
+                                    <button
+                                      onClick={() => handleUpdateEmail(invitation)}
+                                      disabled={!isValidInviteEmail(newEmailValue) || isSendingChangeEmail}
+                                      className="flex items-center gap-1 px-2 py-1 text-xs bg-green-600 text-white rounded hover:bg-green-700 disabled:opacity-50 disabled:cursor-not-allowed transition-colors"
+                                    >
+                                      <Send className="w-3 h-3" />
+                                      {isSendingChangeEmail ? 'Sending…' : 'Send'}
+                                    </button>
+                                    <button
+                                      onClick={() => { setEditingEmailId(null); setNewEmailValue(''); }}
+                                      className="px-2 py-1 text-xs text-gray-600 hover:bg-gray-100 rounded transition-colors"
+                                    >
+                                      Cancel
+                                    </button>
+                                  </div>
+                                </div>
+                              ) : (
+                                <button
+                                  onClick={() => { setEditingEmailId(invitation.id); setNewEmailValue(invitation.candidate_email); }}
+                                  className="flex items-center gap-1 px-3 py-1.5 text-xs border border-gray-400 text-gray-700 hover:bg-gray-50 rounded-lg transition-colors whitespace-nowrap"
+                                >
+                                  <Pencil className="w-3.5 h-3.5" />
+                                  Change Email
+                                </button>
+                              )
                             ) : invitation.status === 'failed' ? (
                               <button
                                 onClick={() => handleResendInvitation(invitation)}
@@ -2800,18 +2937,51 @@ export default function Assessments({ jobs, onOpenCandidateView, onNavigateToJDC
             {/* Modal Footer */}
             <div className="px-6 py-4 border-t border-gray-200 flex items-center justify-between bg-gray-50">
               <p className="text-sm text-gray-500">
-                Showing <strong>{trackingInvitations.length}</strong> of <strong>{invitationStats.total}</strong> invites
+                Showing <strong>{trackingStartIndex}</strong> to <strong>{trackingEndIndex}</strong> of <strong>{trackingTotalItems}</strong> invites
               </p>
-              <button
-                onClick={() => {
-                  setShowTrackInvitesModal(false);
-                  setSelectedAssessmentForTracking(null);
-                  setTrackingInvitations([]);
-                }}
-                className="px-4 py-2 text-sm text-gray-700 hover:bg-gray-200 rounded-lg transition-colors"
-              >
-                Close
-              </button>
+              <div className="flex items-center gap-2">
+                {trackingPaginationVisible && (
+                  <>
+                    <button
+                      onClick={() => setTrackingCurrentPage(1)}
+                      disabled={trackingCurrentPage === 1}
+                      className="px-3 py-1.5 text-sm border border-gray-300 rounded-lg disabled:opacity-50 disabled:cursor-not-allowed hover:bg-white"
+                    >
+                      First
+                    </button>
+                    <button
+                      onClick={() => setTrackingCurrentPage(trackingCurrentPage - 1)}
+                      disabled={trackingCurrentPage === 1}
+                      className="px-3 py-1.5 text-sm border border-gray-300 rounded-lg disabled:opacity-50 disabled:cursor-not-allowed hover:bg-white"
+                    >
+                      Prev
+                    </button>
+                    <span className="px-2 text-sm text-gray-600">
+                      Page {trackingCurrentPage} of {trackingTotalPages}
+                    </span>
+                    <button
+                      onClick={() => setTrackingCurrentPage(trackingCurrentPage + 1)}
+                      disabled={trackingCurrentPage === trackingTotalPages}
+                      className="px-3 py-1.5 text-sm border border-gray-300 rounded-lg disabled:opacity-50 disabled:cursor-not-allowed hover:bg-white"
+                    >
+                      Next
+                    </button>
+                    <button
+                      onClick={() => setTrackingCurrentPage(trackingTotalPages)}
+                      disabled={trackingCurrentPage === trackingTotalPages}
+                      className="px-3 py-1.5 text-sm border border-gray-300 rounded-lg disabled:opacity-50 disabled:cursor-not-allowed hover:bg-white"
+                    >
+                      Last
+                    </button>
+                  </>
+                )}
+                <button
+                  onClick={closeTrackInvitesModal}
+                  className="px-4 py-2 text-sm text-gray-700 hover:bg-gray-200 rounded-lg transition-colors"
+                >
+                  Close
+                </button>
+              </div>
             </div>
           </div>
         </div>

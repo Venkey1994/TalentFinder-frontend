@@ -48,42 +48,10 @@ import {
 } from '@/components/ui/alert-dialog';
 import FeatureGate from '@/components/shared/FeatureGate';
 import { usePlanFeatures } from '@/lib/hooks/usePlanFeature';
+import { formatIST, formatISTDate } from '@/lib/utils/dateUtils';
 
-// Helper function to format date in IST (UTC+5:30)
-const formatDateIST = (dateString: string | null | undefined): string => {
-  if (!dateString) return '-';
-  try {
-    const date = new Date(dateString);
-    // Format in IST timezone
-    return date.toLocaleDateString('en-IN', {
-      timeZone: 'Asia/Kolkata',
-      day: '2-digit',
-      month: 'short',
-      year: 'numeric',
-    });
-  } catch {
-    return '-';
-  }
-};
-
-// Helper function to format date with time in IST
-const formatDateTimeIST = (dateString: string | null | undefined): string => {
-  if (!dateString) return '-';
-  try {
-    const date = new Date(dateString);
-    return date.toLocaleString('en-IN', {
-      timeZone: 'Asia/Kolkata',
-      day: '2-digit',
-      month: 'short',
-      year: 'numeric',
-      hour: '2-digit',
-      minute: '2-digit',
-      hour12: true,
-    });
-  } catch {
-    return '-';
-  }
-};
+const formatDateIST = formatISTDate;
+const formatDateTimeIST = formatIST;
 
 // Drag item type for resumes (must match ResumeTable and FolderTree)
 const RESUME_DRAG_TYPE = 'RESUME';
@@ -341,7 +309,14 @@ function DraggableCardResumeRow({
 export default function MyResumesPage() {
   const router = useRouter();
   const searchParams = useSearchParams();
-  const { user, isTenantAdmin, hasPermission, isLoading: authLoading } = useAuth();
+  const { user, isTenantAdmin, hasPermission, hasPermissionCode, isLoading: authLoading } = useAuth();
+  const canViewMyResumes = isTenantAdmin || hasPermissionCode('my_resumes:read');
+  const canUploadMyResumes = isTenantAdmin || hasPermissionCode('my_resumes:upload') || hasPermissionCode('my_resumes:create');
+  const canUpdateMyResumes = isTenantAdmin || hasPermissionCode('my_resumes:update');
+  const canDeleteMyResumes = isTenantAdmin || hasPermissionCode('my_resumes:delete');
+  const canArchiveMyResumes = isTenantAdmin || hasPermissionCode('my_resumes:archive');
+  const canShareMyResumes = isTenantAdmin || hasPermissionCode('my_resumes:share');
+  const canMoveMyResumes = isTenantAdmin || hasPermissionCode('my_resumes:update') || hasPermissionCode('my_resumes:upload') || hasPermissionCode('my_resumes:create');
   const { hasPlanFeature } = usePlanFeatures();
   const [resumes, setResumes] = useState<Resume[]>([]);
   const [folders, setFolders] = useState<FolderType[]>([]);
@@ -571,7 +546,7 @@ export default function MyResumesPage() {
           statuses: batch.items?.map((item: any) => ({
             id: item.id,
             fileName: item.file_name,
-            status: item.status,
+            status: item.status === 'duplicated' ? 'duplicate' : item.status,
             errorMessage: item.error_message,
             candidateName: item.candidate_name,
             resumeId: item.resume_id,
@@ -612,8 +587,23 @@ export default function MyResumesPage() {
     e.stopPropagation();
     setRetryingBatches(prev => new Set(prev).add(batchId));
     try {
-      await resumeService.retryBatchItems(batchId);
-      toast.success('Retrying stuck items. No additional units deducted.');
+      const res = await resumeService.retryBatchItems(batchId);
+      const deducted = res?.units_deducted ?? 0;
+      toast.success(
+        deducted > 0
+          ? `Retrying items. ${deducted} unit(s) deducted for quota-exceeded files.`
+          : 'Retrying stuck items. No additional units deducted.'
+      );
+      // Refresh upload history so items show as "pending" and start polling for progress
+      const batches = await resumeService.listUploadBatches(50);
+      if (batches?.batches) {
+        setUploadHistory(prev => {
+          const otherBatches = prev.filter(r => r.source !== 'my-resumes');
+          const updated = batches.batches.map((b: any) => ({ ...b, source: 'my-resumes', statuses: b.items || [] }));
+          return [...otherBatches, ...updated];
+        });
+      }
+      startBatchPolling(batchId);
     } catch (err: any) {
       toast.error(err?.message || 'Failed to retry batch items');
     } finally {
@@ -647,8 +637,23 @@ export default function MyResumesPage() {
     e.stopPropagation();
     setRetryingItems(prev => new Set(prev).add(itemId));
     try {
-      await resumeService.retryItem(batchId, itemId);
-      toast.success('Retrying file. No additional units deducted.');
+      const res = await resumeService.retryItem(batchId, itemId);
+      const deducted = res?.units_deducted ?? 0;
+      toast.success(
+        deducted > 0
+          ? 'Retrying file. 1 Resume Upload unit deducted.'
+          : 'Retrying file. No additional units deducted.'
+      );
+      // Refresh upload history so the item shows as "pending/queued" and start polling for progress
+      const batches = await resumeService.listUploadBatches(50);
+      if (batches?.batches) {
+        setUploadHistory(prev => {
+          const otherBatches = prev.filter(r => r.source !== 'my-resumes');
+          const updated = batches.batches.map((b: any) => ({ ...b, source: 'my-resumes', statuses: b.items || [] }));
+          return [...otherBatches, ...updated];
+        });
+      }
+      startBatchPolling(batchId);
     } catch (err: any) {
       toast.error(err?.message || 'Failed to retry file');
     } finally {
@@ -679,6 +684,54 @@ export default function MyResumesPage() {
 
   // Ref to store active polling intervals for cleanup
   const pollingIntervalsRef = useRef<Set<NodeJS.Timeout>>(new Set());
+
+  // Start (or restart) polling for a batch — used after retry so items progress in real-time
+  const startBatchPolling = (batchId: string) => {
+    const pollInterval = setInterval(async () => {
+      try {
+        const status = await resumeService.getBatchStatus(batchId);
+        setUploadHistory(prev => prev.map(record =>
+          record.id === batchId
+            ? {
+                ...record,
+                completed: status.completed,
+                pending: status.pending,
+                duplicated: status.duplicates,
+                versioned: status.versions,
+                errors: status.errors,
+                status: status.status,
+                statuses: status.items?.map((item: any) => ({
+                  id: item.id,
+                  fileName: item.file_name,
+                  status: item.status === 'duplicated' ? 'duplicate' : item.status,
+                  errorMessage: item.error_message,
+                  candidateName: item.candidate_name,
+                  resumeId: item.resume_id,
+                })) || [],
+              }
+            : record
+        ));
+        const hasActiveItems = status.items?.some((item: any) =>
+          item.status === 'pending' || item.status === 'processing'
+        ) ?? false;
+        if (status.status === 'completed' || !hasActiveItems) {
+          clearInterval(pollInterval);
+          pollingIntervalsRef.current.delete(pollInterval);
+          fetchUploadHistory();
+          fetchData();
+        }
+      } catch {
+        clearInterval(pollInterval);
+        pollingIntervalsRef.current.delete(pollInterval);
+      }
+    }, 3000);
+    pollingIntervalsRef.current.add(pollInterval);
+    // Safety: stop polling after 10 minutes regardless
+    setTimeout(() => {
+      clearInterval(pollInterval);
+      pollingIntervalsRef.current.delete(pollInterval);
+    }, 600000);
+  };
 
   const fetchData = async (searchTerm?: string, currentFilters?: any, folderId?: string, silent?: boolean) => {
     console.log('[FETCH] fetchData called', {
@@ -976,7 +1029,7 @@ export default function MyResumesPage() {
   const handleDeleteResumes = (ids: string[]) => {
     const names = ids.map(id => {
       const r = resumes.find(r => r.id === id);
-      return r?.candidate_name || r?.file_name || 'Unknown';
+      return r?.candidate_name || r?.file_name || 'this resume';
     });
     setDeleteResumeConfirm({ isOpen: true, ids, names });
   };
@@ -1450,6 +1503,10 @@ export default function MyResumesPage() {
 
   const handleCreateFolder = async (name: string, parentId?: string) => {
     try {
+      if (/<[^>]+>/.test(name) || /javascript:|data:|vbscript:/i.test(name)) {
+        toast.error('Folder name must not contain HTML or script content');
+        return;
+      }
       // Helper to get all folders including nested children
       const getAllFolders = (folderList: FolderType[]): FolderType[] => {
         const result: FolderType[] = [];
@@ -1508,6 +1565,10 @@ export default function MyResumesPage() {
 
   const handleRenameFolder = async (id: string, name: string) => {
     try {
+      if (/<[^>]+>/.test(name) || /javascript:|data:|vbscript:/i.test(name)) {
+        toast.error('Folder name must not contain HTML or script content');
+        return;
+      }
       // Prevent renaming "Archived Resumes" folder
       const folderToRename = folders.find(f => f.id === id);
       if (folderToRename && folderToRename.name === 'Archived Resumes' && !folderToRename.parentId) {
@@ -1944,7 +2005,7 @@ export default function MyResumesPage() {
         initialStatuses = fullStatus.items?.map((item: any) => ({
           id: item.id,
           fileName: item.file_name,
-          status: item.status,
+          status: item.status === 'duplicated' ? 'duplicate' : item.status,
           errorMessage: item.error_message,
           candidateName: item.candidate_name,
           resumeId: item.resume_id,
@@ -1994,7 +2055,7 @@ export default function MyResumesPage() {
                   statuses: status.items?.map((item: any) => ({
                     id: item.id,
                     fileName: item.file_name,
-                    status: item.status,
+                    status: item.status === 'duplicated' ? 'duplicate' : item.status,
                     errorMessage: item.error_message,
                     candidateName: item.candidate_name,
                     resumeId: item.resume_id,
@@ -2208,36 +2269,34 @@ export default function MyResumesPage() {
           <p className="text-xs sm:text-sm text-gray-600">Resumes uploaded by you</p>
         </div>
         <div className="flex gap-2 sm:gap-3 w-full sm:w-auto">
-          <button
-            onClick={() => setIsUploadHistoryModalOpen(true)}
-            className="relative flex items-center justify-center gap-1.5 sm:gap-2 bg-white text-gray-700 px-3 sm:px-4 py-2 sm:py-2.5 rounded-md border border-gray-300 hover:bg-gray-50 transition-colors text-xs sm:text-sm flex-1 sm:flex-initial"
-          >
-            <History className="w-4 h-4 sm:w-5 sm:h-5" />
-            <span className="hidden sm:inline">Upload History</span>
-            <span className="sm:hidden">History</span>
-            {uploadHistory.filter(r => r.source === 'my-resumes' && (r.status === 'processing' || r.pending > 0)).length > 0 && (
-              <span className="absolute -top-1 -right-1 flex h-5 w-5">
-                <span className="animate-ping absolute inline-flex h-full w-full rounded-full bg-blue-400 opacity-75"></span>
-                <span className="relative inline-flex rounded-full h-5 w-5 bg-blue-500 text-white text-xs items-center justify-center">
-                  {uploadHistory.filter(r => r.source === 'my-resumes' && (r.status === 'processing' || r.pending > 0)).length}
+          {canViewMyResumes && (
+            <button
+              onClick={() => setIsUploadHistoryModalOpen(true)}
+              className="relative flex items-center justify-center gap-1.5 sm:gap-2 bg-white text-gray-700 px-3 sm:px-4 py-2 sm:py-2.5 rounded-md border border-gray-300 hover:bg-gray-50 transition-colors text-xs sm:text-sm flex-1 sm:flex-initial"
+            >
+              <History className="w-4 h-4 sm:w-5 sm:h-5" />
+              <span className="hidden sm:inline">Upload History</span>
+              <span className="sm:hidden">History</span>
+              {uploadHistory.filter(r => r.source === 'my-resumes' && (r.status === 'processing' || r.pending > 0)).length > 0 && (
+                <span className="absolute -top-1 -right-1 flex h-5 w-5">
+                  <span className="animate-ping absolute inline-flex h-full w-full rounded-full bg-blue-400 opacity-75"></span>
+                  <span className="relative inline-flex rounded-full h-5 w-5 bg-blue-500 text-white text-xs items-center justify-center">
+                    {uploadHistory.filter(r => r.source === 'my-resumes' && (r.status === 'processing' || r.pending > 0)).length}
+                  </span>
                 </span>
-              </span>
-            )}
-          </button>
-          <button
-            onClick={() => setIsUploadModalOpen(true)}
-            disabled={!authLoading && !hasPermission('canUploadResumes') && !isTenantAdmin}
-            title={!authLoading && !hasPermission('canUploadResumes') && !isTenantAdmin ? 'You do not have permission to upload resumes. Contact your administrator.' : 'Upload Resume'}
-            className={`flex items-center justify-center gap-1.5 sm:gap-2 px-4 sm:px-6 py-2 sm:py-2.5 rounded-md transition-colors text-xs sm:text-sm flex-1 sm:flex-initial ${
-              authLoading || hasPermission('canUploadResumes') || isTenantAdmin
-                ? 'bg-gray-800 text-white hover:bg-gray-900 cursor-pointer'
-                : 'bg-gray-300 text-gray-500 cursor-not-allowed opacity-60'
-            }`}
-          >
-            <Plus className="w-4 h-4 sm:w-5 sm:h-5" />
-            <span className="hidden sm:inline">Upload Resume</span>
-            <span className="sm:hidden">Upload</span>
-          </button>
+              )}
+            </button>
+          )}
+          {canUploadMyResumes && (
+            <button
+              onClick={() => setIsUploadModalOpen(true)}
+              className="flex items-center justify-center gap-1.5 sm:gap-2 px-4 sm:px-6 py-2 sm:py-2.5 rounded-md transition-colors text-xs sm:text-sm flex-1 sm:flex-initial bg-gray-800 text-white hover:bg-gray-900 cursor-pointer"
+            >
+              <Plus className="w-4 h-4 sm:w-5 sm:h-5" />
+              <span className="hidden sm:inline">Upload Resume</span>
+              <span className="sm:hidden">Upload</span>
+            </button>
+          )}
         </div>
       </div>
 
@@ -2247,14 +2306,14 @@ export default function MyResumesPage() {
           <BulkActionsBar
             selectedCount={selectedResumes.length}
             onCancel={() => setSelectedResumes([])}
-            onMoveToFolder={(folderId) => handleMoveToFolder(selectedResumes, folderId)}
-            onApplyToJob={hasPlanFeature('resume_scoring') && (hasPermission('canRunScoring') || isTenantAdmin) ? handleApplyToJob : undefined}
+            onMoveToFolder={canMoveMyResumes ? (folderId) => handleMoveToFolder(selectedResumes, folderId) : undefined}
+            onApplyToJob={hasPlanFeature('resume_scoring') && (isTenantAdmin || (hasPermission('canRunScoring') && hasPermissionCode('my_resumes:apply_job'))) ? handleApplyToJob : undefined}
             onDownload={handleBulkDownload}
-            onDelete={hasPermission('canDeleteResumes') || isTenantAdmin ? () => handleDeleteResumes(selectedResumes) : undefined}
+            onDelete={canDeleteMyResumes ? () => handleDeleteResumes(selectedResumes) : undefined}
             folders={folders.filter(f => f.id !== 'all' && !(f.name.toLowerCase() === 'root' && !f.parentId))}
-            onAssessment={hasPlanFeature('assessment') && (hasPermission('canCreateAssessments') || isTenantAdmin) ? handleAssessment : undefined}
-            onArchive={() => handleArchiveResumes(selectedResumes)}
-            onAITalentMatch={hasPlanFeature('ai_talent_match') && (hasPermission('canRunAiMatch') || isTenantAdmin) ? handleAITalentMatch : undefined}
+            onAssessment={hasPlanFeature('assessment') && (isTenantAdmin || (hasPermission('canCreateAssessments') && hasPermissionCode('my_resumes:assessment'))) ? handleAssessment : undefined}
+            onArchive={canArchiveMyResumes ? () => handleArchiveResumes(selectedResumes) : undefined}
+            onAITalentMatch={hasPlanFeature('ai_talent_match') && (isTenantAdmin || (hasPermission('canRunAiMatch') && hasPermissionCode('my_resumes:ai_match'))) ? handleAITalentMatch : undefined}
           />
         )}
 
@@ -2329,14 +2388,15 @@ export default function MyResumesPage() {
               folders={folders}
               selectedFolder={selectedFolder}
               onSelectFolder={(folderId: string) => { setSelectedFolder(folderId); setCurrentPage(1); }}
-              onCreateFolder={hasPermission('canUploadResumes') || isTenantAdmin ? handleCreateFolder : undefined}
-              onRenameFolder={hasPermission('canUpdateResumes') || isTenantAdmin ? handleRenameFolder : undefined}
-              onDeleteFolder={hasPermission('canDeleteResumes') || isTenantAdmin ? handleDeleteFolder : undefined}
+              onCreateFolder={canUploadMyResumes ? handleCreateFolder : undefined}
+              onRenameFolder={canUpdateMyResumes ? handleRenameFolder : undefined}
+              onDeleteFolder={canDeleteMyResumes ? handleDeleteFolder : undefined}
               onUploadToFolder={(folderId) => {
+                if (!canUploadMyResumes) return;
                 setSelectedFolder(folderId);
                 setIsUploadModalOpen(true);
               }}
-              onMoveToFolder={handleMoveToFolder}
+              onMoveToFolder={canMoveMyResumes ? handleMoveToFolder : undefined}
               selectedResumes={selectedResumes}
               resumes={resumes}
               width={folderTreeWidth}
@@ -2385,13 +2445,19 @@ export default function MyResumesPage() {
                   onSelectResume={handleSelectResume}
                   onSelectAll={handleSelectAll}
                   onQuickView={(resume) => setQuickViewResume(resume)}
-                  onApplyToJob={hasPlanFeature('resume_scoring') && (hasPermission('canRunScoring') || isTenantAdmin) ? handleSingleResumeApplyToJob : undefined}
-                  onDelete={hasPermission('canDeleteResumes') || isTenantAdmin ? (id) => handleDelete(id) : undefined}
-                  onMoveToFolder={handleMoveToFolder}
+                  onApplyToJob={hasPlanFeature('resume_scoring') && (isTenantAdmin || (hasPermission('canRunScoring') && hasPermissionCode('my_resumes:apply_job'))) ? handleSingleResumeApplyToJob : undefined}
+                  onDelete={canDeleteMyResumes ? (id) => handleDelete(id) : undefined}
+                  onMoveToFolder={canMoveMyResumes ? handleMoveToFolder : undefined}
                   folders={folders.filter(f => f.id !== 'all' && !(f.name.toLowerCase() === 'root' && !f.parentId))}
-                  onViewDetails={(resume) => router.push(`/recruitment/resume-view/${resume.id}`)}
+                  onViewDetails={(resume) => {
+                    sessionStorage.setItem('resumeNavList', JSON.stringify(filteredResumes.map((r) => r.id)));
+                    sessionStorage.setItem('resumeNavSource', 'my-resumes');
+                    router.push(`/recruitment/resume-view/${resume.id}`);
+                  }}
                   highlightQuery={appliedSearchQuery}
-                  onArchive={(resumeId) => handleArchiveResumes([resumeId])}
+                  onArchive={canArchiveMyResumes ? (resumeId) => handleArchiveResumes([resumeId]) : undefined}
+                  canShare={canShareMyResumes}
+                  canTag={canUpdateMyResumes}
                   disablePagination={true}
                   isArchivedFolder={
                     folders.some(f => f.name === 'Archived Resumes' && !f.parentId && f.id === selectedFolder)
@@ -2699,8 +2765,12 @@ export default function MyResumesPage() {
                             isLast={index === folderResumes.length - 1}
                             onSelect={handleSelectResume}
                             onQuickView={(r) => setQuickViewResume(r)}
-                            onDelete={hasPermission('canDeleteResumes') || isTenantAdmin ? handleDelete : undefined}
-                            onViewDetails={(r) => router.push(`/recruitment/resume-view/${r.id}`)}
+                            onDelete={canDeleteMyResumes ? handleDelete : undefined}
+                            onViewDetails={(r) => {
+                              sessionStorage.setItem('resumeNavList', JSON.stringify(folderResumes.map((x) => x.id)));
+                              sessionStorage.setItem('resumeNavSource', 'my-resumes');
+                              router.push(`/recruitment/resume-view/${r.id}`);
+                            }}
                           />
                         ))}
                         </div>
@@ -2713,7 +2783,11 @@ export default function MyResumesPage() {
                               className={`bg-white border rounded-lg p-4 cursor-pointer hover:shadow-md transition-all ${
                                 selectedResumes.includes(resume.id) ? 'border-blue-400 bg-blue-50' : 'border-gray-200'
                               }`}
-                              onClick={() => router.push(`/recruitment/resume-view/${resume.id}`)}
+                              onClick={() => {
+                                sessionStorage.setItem('resumeNavList', JSON.stringify(folderResumes.map((x) => x.id)));
+                                sessionStorage.setItem('resumeNavSource', 'my-resumes');
+                                router.push(`/recruitment/resume-view/${resume.id}`);
+                              }}
                             >
                               <div className="flex items-start gap-3 mb-3">
                                 <input
@@ -2757,7 +2831,7 @@ export default function MyResumesPage() {
                                   <Eye className="w-4 h-4" />
                                   View
                                 </button>
-                                {(hasPermission('canDeleteResumes') || isTenantAdmin) && (
+                                {canDeleteMyResumes && (
                                   <button
                                     onClick={(e) => { e.stopPropagation(); handleDelete(resume.id); }}
                                     className="px-3 py-2 text-sm text-red-600 bg-red-50 hover:bg-red-100 rounded-lg flex items-center justify-center gap-1"
@@ -3552,7 +3626,7 @@ export default function MyResumesPage() {
                                           </span>
                                           <span className="flex items-center gap-1 text-red-600">
                                             <AlertCircle className="w-3 h-3" />
-                                            {record.statuses.filter((f: any) => f.status === 'error' || f.status === 'duplicate').length}
+                                            {record.statuses.filter((f: any) => f.status === 'error' || f.status === 'duplicate' || f.status === 'duplicated').length}
                                           </span>
                                         </div>
                                       </div>
@@ -3999,11 +4073,7 @@ export default function MyResumesPage() {
                                     )}
                                     {assessment.created_at && (
                                       <span>
-                                        {(() => {
-                                          const dateWithZ = assessment.created_at + (assessment.created_at.includes('Z') ? '' : 'Z');
-                                          const date = new Date(dateWithZ);
-                                          return `${date.toLocaleDateString('en-IN', { timeZone: 'Asia/Kolkata', month: 'short', day: 'numeric', year: 'numeric' })} at ${date.toLocaleTimeString('en-IN', { timeZone: 'Asia/Kolkata', hour: '2-digit', minute: '2-digit', hour12: true })}`;
-                                        })()}
+                                        {formatIST(assessment.created_at)}
                                       </span>
                                     )}
                                   </div>
@@ -4160,12 +4230,20 @@ export default function MyResumesPage() {
               <Trash2 className="w-5 h-5 text-red-500" />
               Delete {deleteResumeConfirm.ids.length === 1 ? 'Resume' : `${deleteResumeConfirm.ids.length} Resumes`}
             </AlertDialogTitle>
-            <AlertDialogDescription>
-              {deleteResumeConfirm.ids.length === 1 ? (
-                <>Are you sure you want to delete <span className="font-medium text-gray-900">{deleteResumeConfirm.names[0]}</span>? This action cannot be undone.</>
-              ) : (
-                <>Are you sure you want to delete <span className="font-medium text-gray-900">{deleteResumeConfirm.ids.length} resumes</span>? This action cannot be undone.</>
-              )}
+            <AlertDialogDescription asChild>
+              <div className="space-y-2 text-sm text-gray-600">
+                <ul className="list-disc list-inside space-y-1">
+                  <li>Deletion is permanent and irreversible</li>
+                  <li>Deleted resumes cannot be recovered</li>
+                  <li>This action cannot be undone.</li>
+                </ul>
+                <p>
+                  {deleteResumeConfirm.ids.length === 1
+                    ? 'Are you sure you want to delete the resume?'
+                    : <>Are you sure you want to delete <span className="font-medium text-gray-900">{deleteResumeConfirm.ids.length} resumes</span>?</>
+                  }
+                </p>
+              </div>
             </AlertDialogDescription>
           </AlertDialogHeader>
           <AlertDialogFooter>

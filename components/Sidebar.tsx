@@ -157,8 +157,10 @@ export default function Sidebar({ activeSection, onSectionChange, user, tenant }
         { id: 'ai-talent-match', label: 'AI Talent Match', icon: Sparkles, permission: 'canViewAiMatch', feature: 'ai_talent_match' },
         // Assessments - requires create assessment permission (or view for viewing results)
         { id: 'assessments', label: 'Assessments', icon: ClipboardList, permission: 'canViewAssessments', feature: 'assessment' },
-        // AI Interviews - requires resume view permission
-        { id: 'ai-interviews', label: 'AI Interviews', icon: Video, permission: 'canViewResumes', feature: 'ai_interview' },
+        // AI Interviews - requires AI interview view permission
+        { id: 'ai-interviews', label: 'AI Interviews', icon: Video, permission: 'canViewAIInterviews', feature: 'ai_interview' },
+        // HR Question Bank - separate evaluation page
+        { id: 'hr-question-bank', label: 'HR Question Bank', icon: ClipboardList, permission: 'canViewHRQuestionBank', feature: 'assessment' },
         // My Resumes - requires resume view permission (upload button hidden separately inside the page)
         { id: 'my-resumes', label: 'My Resumes', icon: Users, permission: 'canViewResumes', feature: 'resume_upload' },
         // Internal Resume Database - requires internal DB access
@@ -177,17 +179,16 @@ export default function Sidebar({ activeSection, onSectionChange, user, tenant }
       ]
     },
 
-    // User Management - Admin only
+    // User Management
     {
       id: 'user-management-section',
       label: 'User Management',
       icon: UserCog,
-      adminOnly: true,
       children: [
         { id: 'user-management', label: 'Users', icon: Users, adminOnly: true },
         { id: 'role-management', label: 'Roles & Permissions', icon: Shield, adminOnly: true },
-        { id: 'team-management', label: 'Teams', icon: Users, adminOnly: true },
-        { id: 'team-chat', label: 'Chat', icon: MessageCircle },  // ✅ Available to ALL users (bypass permission check)
+        { id: 'team-management', label: 'Teams', icon: Users, permission: 'canViewTeams' },
+        { id: 'team-chat', label: 'Chat', icon: MessageCircle },  // ✅ Available to ALL users
       ]
     },
 

@@ -4,7 +4,9 @@ import { RotateCcw, Download, Search, Loader2, AlertCircle, CheckCircle2, Clock,
 import { useState, useEffect, useMemo } from 'react';
 import { handleUnauthorized } from '@/lib/services/api';
 import { generateRefundReceiptPDF } from '@/lib/utils/pdfInvoice';
+import { formatISTDate } from '@/lib/utils/dateUtils';
 import { toast } from 'sonner';
+import { useAuth } from '@/lib/hooks/useAuth';
 
 // Use backend proxy instead of direct Admin API calls
 const API_URL = process.env.NEXT_PUBLIC_API_URL || 'http://localhost:8001/api/v1';
@@ -69,6 +71,8 @@ const STATUS_OPTIONS = [
 ];
 
 export default function RefundHistoryPage() {
+  const { hasPermission } = useAuth();
+  const canExportRefundHistory = hasPermission('canExportUsage');
   const [searchQuery, setSearchQuery] = useState('');
   const [loading, setLoading] = useState(true);
   const [refunds, setRefunds] = useState<RefundInvoice[]>([]);
@@ -172,16 +176,6 @@ export default function RefundHistoryPage() {
     });
   }, [refunds, searchQuery, statusFilter, startDate, endDate]);
 
-  const formatDate = (dateString: string | null) => {
-    if (!dateString) return '-';
-    const date = new Date(dateString);
-    return date.toLocaleDateString('en-US', {
-      month: 'short',
-      day: 'numeric',
-      year: 'numeric'
-    });
-  };
-
   const formatAmount = (amount: number) => {
     return `₹${Math.abs(amount).toLocaleString('en-IN', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
   };
@@ -237,7 +231,7 @@ export default function RefundHistoryPage() {
     const csvHeaders = ['Refund #', 'Date', 'Original Invoice', 'Reason', 'Amount', 'Status', 'Refund Method', 'Processed By'];
     const csvRows = filteredRefunds.map(r => [
       r.invoice_number || '',
-      formatDate(r.issue_date),
+      formatISTDate(r.issue_date),
       r.metadata?.original_invoice_number || '',
       r.metadata?.reason || r.line_items?.[0]?.description || '',
       Math.abs(r.total_amount_inr || 0).toFixed(2),
@@ -288,14 +282,16 @@ export default function RefundHistoryPage() {
               </div>
             </div>
             <div className="flex items-center gap-2">
-              <button
-                onClick={handleExportCSV}
-                disabled={loading || filteredRefunds.length === 0}
-                className="px-4 py-2 border border-gray-300 text-gray-700 rounded-lg hover:bg-gray-50 transition-colors font-medium flex items-center gap-2 disabled:opacity-50"
-              >
-                <Download className="w-4 h-4" />
-                Export CSV
-              </button>
+              {canExportRefundHistory && (
+                <button
+                  onClick={handleExportCSV}
+                  disabled={loading || filteredRefunds.length === 0}
+                  className="px-4 py-2 border border-gray-300 text-gray-700 rounded-lg hover:bg-gray-50 transition-colors font-medium flex items-center gap-2 disabled:opacity-50"
+                >
+                  <Download className="w-4 h-4" />
+                  Export CSV
+                </button>
+              )}
               <button
                 onClick={fetchRefundData}
                 disabled={loading}
@@ -468,7 +464,7 @@ export default function RefundHistoryPage() {
                         </div>
                       </td>
                       <td className="px-4 py-4">
-                        <div className="text-sm text-gray-900">{formatDate(refund.issue_date)}</div>
+                        <div className="text-sm text-gray-900">{formatISTDate(refund.issue_date)}</div>
                       </td>
                       <td className="px-4 py-4">
                         <div className="text-sm text-gray-900 truncate" title={refund.metadata?.original_invoice_number || ''}>
@@ -539,7 +535,7 @@ export default function RefundHistoryPage() {
                 <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 sm:gap-4 mb-6">
                   <div>
                     <p className="text-xs text-gray-500 uppercase">Issue Date</p>
-                    <p className="text-sm font-medium text-gray-900">{formatDate(selectedRefund.issue_date)}</p>
+                    <p className="text-sm font-medium text-gray-900">{formatISTDate(selectedRefund.issue_date)}</p>
                   </div>
                   <div>
                     <p className="text-xs text-gray-500 uppercase">Original Invoice</p>
@@ -565,7 +561,7 @@ export default function RefundHistoryPage() {
                   {selectedRefund.paid_at && (
                     <div>
                       <p className="text-xs text-gray-500 uppercase">Paid At</p>
-                      <p className="text-sm font-medium text-gray-900">{formatDate(selectedRefund.paid_at)}</p>
+                      <p className="text-sm font-medium text-gray-900">{formatISTDate(selectedRefund.paid_at)}</p>
                     </div>
                   )}
                 </div>

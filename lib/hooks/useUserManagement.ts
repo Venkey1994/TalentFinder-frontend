@@ -5,6 +5,7 @@
 
 import { useState, useEffect, useCallback } from 'react';
 import { handleUnauthorized } from '@/lib/services/api';
+import { formatISTDate } from '@/lib/utils/dateUtils';
 
 const API_URL = process.env.NEXT_PUBLIC_API_URL || 'http://localhost:8000/api/v1';
 
@@ -158,7 +159,7 @@ function formatTimeAgo(dateStr: string | null): string {
   if (diffHours < 24) return `${diffHours} hours ago`;
   if (diffDays === 1) return '1 day ago';
   if (diffDays < 7) return `${diffDays} days ago`;
-  return date.toLocaleDateString();
+  return formatISTDate(dateStr);
 }
 
 // Map API status to display status
@@ -313,7 +314,21 @@ export function useUserManagement() {
         return { success: false };
       }
 
-      if (!response.ok) throw new Error('Failed to invite user');
+      if (!response.ok) {
+        const errData = await response.json().catch(() => ({}));
+        const detail = errData?.detail;
+        let message = 'Failed to invite user';
+        if (typeof detail === 'string') {
+          message = detail;
+        } else if (detail?.message) {
+          message = detail.message;
+        } else if (detail?.error) {
+          message = detail.error;
+        } else if (Array.isArray(detail) && detail[0]?.msg) {
+          message = detail[0].msg;
+        }
+        throw new Error(message);
+      }
 
       await fetchUsers();
       return { success: true };
@@ -330,8 +345,8 @@ export function useUserManagement() {
         status: 'Pending',
         lastActive: 'Never',
         invitationStatus: 'Sent',
-        invitationSentDate: new Date().toLocaleDateString('en-US', { month: 'short', day: 'numeric', year: 'numeric' }),
-        invitationExpiryDate: new Date(Date.now() + 7 * 24 * 60 * 60 * 1000).toLocaleDateString('en-US', { month: 'short', day: 'numeric', year: 'numeric' }),
+        invitationSentDate: formatISTDate(new Date().toISOString()),
+        invitationExpiryDate: formatISTDate(new Date(Date.now() + 7 * 24 * 60 * 60 * 1000).toISOString()),
       };
       setUsers(prev => [...prev, newUser]);
       setCounts(prev => ({ ...prev, total: prev.total + 1, pending: prev.pending + 1 }));
@@ -364,8 +379,8 @@ export function useUserManagement() {
           ? {
               ...u,
               invitationStatus: 'Sent' as const,
-              invitationSentDate: new Date().toLocaleDateString('en-US', { month: 'short', day: 'numeric', year: 'numeric' }),
-              invitationExpiryDate: new Date(Date.now() + 7 * 24 * 60 * 60 * 1000).toLocaleDateString('en-US', { month: 'short', day: 'numeric', year: 'numeric' }),
+              invitationSentDate: formatISTDate(new Date().toISOString()),
+              invitationExpiryDate: formatISTDate(new Date(Date.now() + 7 * 24 * 60 * 60 * 1000).toISOString()),
             }
           : u
       ));

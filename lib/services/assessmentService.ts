@@ -152,9 +152,54 @@ export interface QuestionEvaluation {
   round_type: string;
   question_type: string;
   question_text: string;
+  problem_title?: string | null;
+  input_format?: string | null;
+  output_format?: string | null;
+  sample_input?: string | null;
+  sample_output?: string | null;
   candidate_answer_text?: string;
   candidate_selected_options?: string[];
   candidate_code_submission?: string;
+  candidate_code_input?: string;
+  candidate_code_execution_status?: string;
+  candidate_code_execution_output?: string;
+  candidate_code_execution_error?: string;
+  candidate_test_results?: {
+    passed?: number;
+    failed?: number;
+    total?: number;
+    points_earned?: number;
+    points_total?: number;
+    testcase_points_earned?: number;
+    testcase_points_total?: number;
+    question_points_earned?: number;
+    question_points_total?: number;
+    score_percentage?: number;
+    syntax_valid?: boolean;
+    execution_status?: string;
+    summary?: string;
+    strengths?: string[];
+    improvements?: string[];
+    marks_breakdown?: {
+      syntax?: { earned: number; total: number; status?: string; reason?: string };
+      execution?: { earned: number; total: number; status?: string; reason?: string };
+      output?: { earned: number; total: number; status?: string; reason?: string };
+      total_marks?: number;
+    };
+    details?: Array<{
+      test_number: number;
+      passed: boolean;
+      input?: string | null;
+      expected_output?: string | null;
+      actual_output?: string | null;
+      error?: string | null;
+      improvement_hint?: string | null;
+      is_hidden: boolean;
+      points: number;
+      points_earned: number;
+      status: string;
+    }>;
+  };
   options?: { id: string; text: string }[];
   correct_answer?: string[];
   ideal_answer?: string;  // Model/ideal answer for text questions (what a good answer should include)
@@ -182,11 +227,13 @@ export interface ProctoringStats {
   paste_count: number;
   window_blur_count: number;
   video_violation_count: number;
+  camera_obstructed_count?: number;  // Subset of video_violations, camera specifically obstructed
   voice_violation_count: number;
   multiple_faces_count: number;
+  face_not_visible_count?: number;   // face_missing events (separate from multiple_faces)
   fullscreen_exit_count: number;
-  screen_capture_count?: number; // screenshot_attempt + screen_recording_attempt combined
-  other_violation_count?: number; // Uncategorized events
+  screen_capture_count?: number;     // screenshot_attempt + screen_recording_attempt combined
+  other_violation_count?: number;    // Uncategorized events
   total_violations: number;
   integrity_status: 'clean' | 'flagged' | 'suspicious';
   proctoring_score?: number;
@@ -315,6 +362,11 @@ export interface AuditTrailListResponse {
 
 // 4b. Combined Audit Trail (Lifecycle + Candidate Activities)
 export type AuditActivityCategory = 'assessment_lifecycle' | 'candidate_activity';
+interface DownloadSessionResponse {
+  token: string;
+  expires_in_seconds: number;
+  scope: string;
+}
 export type AuditActivityType =
   | 'assessment_created'
   | 'assessment_updated'
@@ -532,7 +584,7 @@ export const assessmentService = {
           candidates: data.candidates,
           frontend_url: frontendUrl,
           custom_message: data.custom_message,
-          expiry_days: data.expiry_days || 7,
+          expiry_days: data.expiry_days ?? 1,
         }
       );
       // Dispatch event to refresh header quota display
@@ -826,9 +878,13 @@ export const assessmentService = {
     try {
       const params: any = {};
       if (attemptId) params.attempt_id = attemptId;
+      const downloadSession = await api.post<DownloadSessionResponse>('/reports/download-session');
       const response = await api.get(`/reports/export/assessment/${assessmentId}`, {
         responseType: 'blob',
         params,
+        headers: {
+          'X-Download-Session': downloadSession.data.token,
+        },
         timeout: 120000, // 2 minutes timeout for PDF generation
       });
       return response.data;
@@ -843,8 +899,12 @@ export const assessmentService = {
    */
   async exportBulkPDFs(assessmentIds: string[]): Promise<Blob> {
     try {
+      const downloadSession = await api.post<DownloadSessionResponse>('/reports/download-session');
       const response = await api.post(`/reports/export/assessments/bulk`, assessmentIds, {
         responseType: 'blob',
+        headers: {
+          'X-Download-Session': downloadSession.data.token,
+        },
       });
       return response.data;
     } catch (error) {
@@ -858,8 +918,12 @@ export const assessmentService = {
    */
   async exportResultsBulkPDFs(assessmentId: string, resultIds: string[]): Promise<Blob> {
     try {
+      const downloadSession = await api.post<DownloadSessionResponse>('/reports/download-session');
       const response = await api.post(`/reports/export/assessment/${assessmentId}/results/bulk`, resultIds, {
         responseType: 'blob',
+        headers: {
+          'X-Download-Session': downloadSession.data.token,
+        },
       });
       return response.data;
     } catch (error) {
@@ -898,6 +962,24 @@ export const assessmentService = {
       return response.data;
     } catch (error) {
       throw new Error(handleApiError(error));
+    }
+  },
+
+  /**
+   * Get tenant-level invitation quota stats
+   * Returns how many invitations are pending (held) vs consumed vs available
+   */
+  async getInvitationStats(): Promise<{
+    total_quota: number;
+    consumed: number;
+    pending: number;
+    available: number;
+  } | null> {
+    try {
+      const response = await api.get('/assessments/invitation-stats');
+      return response.data;
+    } catch {
+      return null; // Gracefully degrade if endpoint not available
     }
   },
 };

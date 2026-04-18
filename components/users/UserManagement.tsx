@@ -1,6 +1,12 @@
 'use client';
 
 import React, { useState, useEffect, useRef } from 'react';
+import {
+  CUSTOM_PERMISSION_CATEGORIES,
+  type CustomPermissionAction,
+  type CustomPermissionCategory,
+  type CustomPermissionSubCategory,
+} from '@/lib/constants/permissionCategories';
 import { useRouter } from 'next/navigation';
 import {
   Search,
@@ -16,6 +22,9 @@ import {
   Settings2,
   Link2,
   AlertCircle,
+  Eye,
+  Shield,
+  Lock,
 } from 'lucide-react';
 import { toast } from 'sonner';
 import { handleUnauthorized } from '@/lib/services/api';
@@ -26,9 +35,14 @@ import { RoleListItem, Permission } from '@/lib/types/rbac';
 import { UserRole } from '@/lib/types/tenant';
 import FeaturePermissionManager from './FeaturePermissionManager';
 import DependencyMatrix from './DependencyMatrix';
-import UserLimits, { useUserLimits } from './UserLimits';
+import { useUserLimits } from './UserLimits';
 import SeatQuotaCard from './SeatQuotaCard';
+import AddSeatsModal from './AddSeatsModal';
 import { useAuth } from '@/components/providers/AuthProvider';
+import { useQuota } from '@/contexts/QuotaContext';
+import { usePlanFeaturesContext } from '@/components/providers/PlanFeaturesProvider';
+import { useGlobalDialog } from '@/components/providers/GlobalDialogProvider';
+import { formatISTDate, formatIST } from '@/lib/utils/dateUtils';
 
 // Types
 interface UserPermissions {
@@ -79,255 +93,11 @@ const MODULE_DISPLAY_NAMES: Record<string, string> = {
   export: 'Data Export',
 };
 
-// ============================================================================
-// CUSTOM PERMISSION CATEGORIES CONFIGURATION
-// ============================================================================
-// This defines the simplified permission structure for the Add/Edit User modal
+// ⚠️  Permission categories are defined in ONE place:
+//     lib/constants/permissionCategories.ts
+// Edit that file to change permissions across all three UIs simultaneously.
+// CUSTOM_PERMISSION_CATEGORIES imported from '@/lib/constants/permissionCategories'
 
-interface CustomPermissionAction {
-  code: string;  // Maps to backend permission code
-  label: string;
-  description?: string;
-}
-
-interface CustomPermissionSubCategory {
-  name: string;
-  viewCode?: string; // Auto-enabled when any action is selected
-  actions: CustomPermissionAction[];
-}
-
-interface CustomPermissionCategory {
-  id: string;
-  name: string;
-  icon?: string;
-  description?: string;
-  isMenuToggle?: boolean;  // If true, shows as single enable/disable toggle
-  viewCode?: string; // Auto-enabled when any action is selected
-  subCategories?: CustomPermissionSubCategory[];
-  actions?: CustomPermissionAction[];
-  dependencies?: {
-    // When this action is enabled, auto-enable these
-    [actionCode: string]: string[];
-  };
-}
-
-// Custom permission categories matching the user's requirements
-// NOTE: These permission codes need to exist in the backend RBAC system
-// Backend permission format: module:action (e.g., jd:create, resumes:delete)
-// viewCode: When any action is selected, the view permission is auto-enabled
-const CUSTOM_PERMISSION_CATEGORIES: CustomPermissionCategory[] = [
-  {
-    id: 'job_description',
-    name: 'Job Description',
-    description: 'Job description management permissions',
-    viewCode: 'jd:read',
-    actions: [
-      { code: 'jd:create', label: 'Create' },
-      { code: 'jd:update', label: 'Edit' },
-      { code: 'jd:delete', label: 'Delete' },
-      { code: 'jd:export', label: 'Export' },
-      { code: 'jd:duplicate', label: 'Duplicate' },
-      { code: 'jd:archive', label: 'Archive' },
-      { code: 'jd:disable', label: 'Disable' },
-    ],
-  },
-  {
-    id: 'resume_scoring',
-    name: 'Resume Scoring',
-    description: 'Resume scoring and evaluation permissions',
-    viewCode: 'scoring:read',  // RBAC permission code that maps to can_view_scoring
-    actions: [
-      { code: 'scoring:score', label: 'Score Resumes' },  // RBAC permission code that maps to can_run_scoring
-      { code: 'scoring:export', label: 'Export' },
-      { code: 'scoring:download', label: 'Download Scorecard' },
-      { code: 'scoring:delete', label: 'Delete' },
-    ],
-    // Important: If Resume Scoring is enabled, Resume Upload is auto-enabled for both My Resumes and Internal Database
-    dependencies: {
-      'scoring:score': ['my_resumes:upload', 'internal_db:upload'],
-    },
-  },
-  {
-    id: 'ai_talent_match',
-    name: 'AI Talent Match',
-    description: 'AI-powered talent matching permissions',
-    viewCode: 'ai_match:read',  // RBAC permission code that maps to can_view_ai_match
-    actions: [
-      { code: 'ai_match:run', label: 'Run AI Match' },  // RBAC permission code that maps to can_run_ai_match
-      { code: 'ai_match:apply', label: 'Apply for Job' },
-      { code: 'ai_match:delete', label: 'Delete' },
-      { code: 'ai_match:export', label: 'Export' },
-    ],
-  },
-  // COMMENTED OUT: Resumes (All Users) - Uncomment if needed for cross-user resume access
-  // Most use cases covered by "My Resumes" (personal) and "Internal Database" (shared)
-  // {
-  //   id: 'resumes_all_users',
-  //   name: 'Resumes (All Users)',
-  //   description: 'Access to all resumes in the system',
-  //   viewCode: 'resumes:read',
-  //   actions: [
-  //     { code: 'resumes:update', label: 'Edit' },
-  //     { code: 'resumes:delete', label: 'Delete' },
-  //     { code: 'resumes:download', label: 'Download' },
-  //     { code: 'resumes:export', label: 'Export' },
-  //     { code: 'resumes:bulk_upload', label: 'Bulk Upload' },
-  //   ],
-  // },
-  {
-    id: 'resume_management',
-    name: 'Resume Management',
-    description: 'Resume and candidate management permissions',
-    subCategories: [
-      {
-        name: 'My Resumes',
-        viewCode: 'my_resumes:read',
-        actions: [
-          { code: 'my_resumes:upload', label: 'Resume Upload' },
-          { code: 'my_resumes:update', label: 'Edit' },
-          { code: 'my_resumes:delete', label: 'Delete' },
-          { code: 'my_resumes:archive', label: 'Archive' },
-        ],
-      },
-      {
-        name: 'Internal Database',
-        viewCode: 'internal_db:read',
-        actions: [
-          { code: 'internal_db:upload', label: 'Resume Upload' },
-          { code: 'internal_db:export', label: 'Export' },
-          // internal_db:delete intentionally omitted — Delete from Internal Database is Tenant Admin only
-          { code: 'internal_db:archive', label: 'Archive' },
-        ],
-      },
-      {
-        name: 'Assessment',
-        viewCode: 'assessments:read',
-        actions: [
-          { code: 'assessments:create', label: 'Create' },
-          { code: 'assessments:invite', label: 'Invite' },
-          { code: 'assessments:review', label: 'Review' },
-          { code: 'assessments:export', label: 'Export' },
-          { code: 'assessments:delete', label: 'Delete' },
-        ],
-      },
-    ],
-  },
-  {
-    id: 'analytics',
-    name: 'Analytics',
-    description: 'Dashboard and analytics permissions',
-    isMenuToggle: true,
-    viewCode: 'analytics:read',
-    actions: [
-      { code: 'analytics:export', label: 'Export' },
-      { code: 'analytics:custom_reports', label: 'Custom Reports' },
-    ],
-  },
-  {
-    id: 'subscription_billing',
-    name: 'Subscription & Billing',
-    description: 'Billing and subscription management',
-    isMenuToggle: true,
-    viewCode: 'billing:read',
-    subCategories: [
-      {
-        name: 'Current Plan',
-        viewCode: 'current_plan:read',
-        actions: [
-          { code: 'billing:upgrade', label: 'Upgrade' },
-        ],
-      },
-      {
-        name: 'Usage & Quotas',
-        viewCode: 'usage:read',
-        actions: [
-          { code: 'usage:upgrade', label: 'Upgrade' },
-          { code: 'usage:export', label: 'Export' },
-        ],
-      },
-      {
-        name: 'Payment Methods',
-        viewCode: 'payment_methods:read',
-        actions: [
-          { code: 'payment_methods:create', label: 'Add' },
-          { code: 'payment_methods:update', label: 'Edit' },
-          { code: 'payment_methods:delete', label: 'Delete' },
-        ],
-      },
-      {
-        name: 'Billing History',
-        actions: [
-          { code: 'billing_history:read', label: 'View' },
-        ],
-      },
-      {
-        name: 'Refund History',
-        actions: [
-          { code: 'refund_history:read', label: 'View' },
-        ],
-      },
-      {
-        name: 'Dispute History',
-        actions: [
-          { code: 'dispute_history:read', label: 'View' },
-        ],
-      },
-    ],
-  },
-  {
-    id: 'settings',
-    name: 'Settings',
-    description: 'System settings and configuration',
-    isMenuToggle: true,
-    viewCode: 'settings:read',
-    subCategories: [
-      {
-        name: 'General Settings',
-        viewCode: 'general_settings:read',
-        actions: [
-          { code: 'settings:general', label: 'Manage' },
-        ],
-      },
-      {
-        name: 'Permissions & Roles',
-        viewCode: 'permissions_roles:read',
-        actions: [
-          { code: 'settings:permissions_roles', label: 'Manage' },
-        ],
-      },
-      {
-        name: 'API Management',
-        viewCode: 'api_management:read',
-        actions: [
-          { code: 'settings:api_management', label: 'Manage' },
-        ],
-      },
-      {
-        name: 'Branding & White Label',
-        viewCode: 'branding:read',
-        actions: [
-          { code: 'settings:branding', label: 'Manage' },
-        ],
-      },
-    ],
-  },
-  {
-    id: 'support',
-    name: 'Support',
-    description: 'Support and security settings',
-    isMenuToggle: true,
-    viewCode: 'support:read',
-    subCategories: [
-      {
-        name: 'Security Settings',
-        viewCode: 'security_settings:read',
-        actions: [
-          { code: 'support:security_settings', label: 'Manage' },
-        ],
-      },
-    ],
-  },
-];
 
 // Helper to get all permission codes from custom categories
 const getAllCustomPermissionCodes = (): string[] => {
@@ -375,14 +145,28 @@ const getPermissionDependencies = (code: string): string[] => {
 // Helper to get a human-readable display name for a permission code
 const getPermissionDisplayName = (code: string): string => {
   for (const cat of CUSTOM_PERMISSION_CATEGORIES) {
+    if (cat.viewCode === code) return cat.name;
     const action = cat.actions?.find(a => a.code === code);
     if (action) return action.label;
     for (const sub of cat.subCategories || []) {
+      if (sub.viewCode === code) return `View ${sub.name}`;
       const subAction = sub.actions.find(a => a.code === code);
       if (subAction) return `${subAction.label} (${sub.name})`;
     }
   }
   return code;
+};
+
+// Helper to get the category viewCode that owns a given permission code
+const getCategoryViewCodeFor = (code: string): string | null => {
+  for (const cat of CUSTOM_PERMISSION_CATEGORIES) {
+    if (cat.viewCode === code) return cat.viewCode;
+    if (cat.actions?.some(a => a.code === code)) return cat.viewCode ?? null;
+    for (const sub of cat.subCategories || []) {
+      if (sub.actions.some(a => a.code === code)) return cat.viewCode ?? null;
+    }
+  }
+  return null;
 };
 
 // Helper to get which currently-enabled permissions block disabling the given code
@@ -490,12 +274,14 @@ const getCategoryPermissionIds = (
 
 interface ApiUser {
   id: string;
+  user_display_id?: string;
   name: string;
   email: string;
   role: string;  // Dynamic role from RBAC
   permissions: UserPermissions;
   is_active: boolean;
   last_login?: string;
+  permission_ids?: number[];
 }
 
 // Default role labels for known roles - RBAC01-07
@@ -682,6 +468,7 @@ const API_URL = process.env.NEXT_PUBLIC_API_URL || 'http://localhost:8000/api/v1
 export default function UserManagement() {
   const router = useRouter();
   const { user: currentUser, refreshUser } = useAuth();
+  const dialog = useGlobalDialog();
   const [users, setUsers] = useState<ApiUser[]>([]);
   const [isLoading, setIsLoading] = useState(true);
   const [searchQuery, setSearchQuery] = useState('');
@@ -708,10 +495,22 @@ export default function UserManagement() {
 
   // RBAC01: User limits hook
   const { limits, isAtLimit, canAddUsers, refresh: refreshLimits } = useUserLimits();
+  const { quotaData } = useQuota();
+  const isTrial = quotaData?.is_trial ?? false;
+
+  // Plan feature flags from /quota-status (via PlanFeaturesProvider)
+  const { hasPlanFeature } = usePlanFeaturesContext();
 
   // Refresh trigger for SeatQuotaCard
   const [seatQuotaRefreshTrigger, setSeatQuotaRefreshTrigger] = useState(0);
+  const [showAddSeatsModal, setShowAddSeatsModal] = useState(false);
   const [isLoadingPermissions, setIsLoadingPermissions] = useState(false);
+
+  // View role permissions popup (same as RoleManagement view modal)
+  const [viewingRolePopup, setViewingRolePopup] = useState<RoleListItem | null>(null);
+  const [viewingRolePopupPermissions, setViewingRolePopupPermissions] = useState<Permission[]>([]);
+  const [isViewingRolePopupLoading, setIsViewingRolePopupLoading] = useState(false);
+
   const [newUser, setNewUser] = useState({
     name: '',
     email: '',
@@ -786,6 +585,7 @@ export default function UserManagement() {
         console.warn('Failed to sync users with Admin API:', error);
         // Continue loading users even if sync fails
       }
+
 
       // Then load users and related data
       loadUsers();
@@ -888,6 +688,21 @@ export default function UserManagement() {
       }
     } finally {
       setIsLoadingPermissions(false);
+    }
+  };
+
+  const handleViewRolePopup = async (role: RoleListItem, e: React.MouseEvent) => {
+    e.stopPropagation();
+    setViewingRolePopup(role);
+    setIsViewingRolePopupLoading(true);
+    setViewingRolePopupPermissions([]);
+    try {
+      const details = await rbacService.getRoleById(role.id);
+      setViewingRolePopupPermissions(details.permissions || []);
+    } catch {
+      setViewingRolePopupPermissions([]);
+    } finally {
+      setIsViewingRolePopupLoading(false);
     }
   };
 
@@ -1216,12 +1031,14 @@ export default function UserManagement() {
       console.log('[LOAD USERS] Raw data from API:', data.users?.slice(0, 2) || data.slice(0, 2));
       const mappedUsers: ApiUser[] = (data.users || data).map((user: any) => ({
         id: user.id.toString(),
+        user_display_id: user.user_display_id,
         name: user.name || user.full_name,
         email: user.email,
         role: user.role || 'viewer',
         permissions: user.permissions || defaultPermissions,
         is_active: user.is_active ?? true,
         last_login: user.last_login,
+        permission_ids: Array.isArray(user.permission_ids) ? user.permission_ids : undefined,
       }));
 
       // DEBUG: Log loaded users
@@ -1366,7 +1183,8 @@ export default function UserManagement() {
       resetCreateModal();
       refreshLimits(); // Refresh user limits count
       setSeatQuotaRefreshTrigger(prev => prev + 1); // Refresh SeatQuotaCard
-      loadUsers();
+      // Small delay to let backend finish RBAC sync before re-fetching
+      setTimeout(() => { loadUsers(); refreshUser(); }, 300);
     } catch (error: any) {
       console.error('Error creating user:', error);
       toast.error(error.message || 'Failed to create user');
@@ -1408,9 +1226,11 @@ export default function UserManagement() {
     try {
       const freshUserData = await userService.getUser(user.id);
 
-      // Ensure permissions are loaded before mapping — handles race condition when user
-      // opens edit modal before loadAllPermissions() has finished on mount.
-      const permissionsForMapping = allPermissions.length > 0 ? allPermissions : await loadAllPermissions();
+      // Ensure permissions are loaded before mapping.
+      // Always refresh once here so newly backfilled tenant permissions
+      // (for example ai_interview:* / hr_question_bank:*) are visible
+      // immediately after a save without requiring a full page reload.
+      const permissionsForMapping = await loadAllPermissions();
 
       // Use permission_ids directly from backend response
       const currentPermissionIds = new Set<number>();
@@ -1422,25 +1242,41 @@ export default function UserManagement() {
           currentPermissionIds.add(id);
         });
         console.log('[EDIT USER] Loaded custom permission IDs from backend:', Array.from(currentPermissionIds));
+
+        const unresolvedIds = freshUserData.permission_ids.filter(
+          (id: number) => !permissionsForMapping.some(p => p.id === id)
+        );
+        if (unresolvedIds.length > 0) {
+          console.warn('[EDIT USER] Some permission IDs are still missing from RBAC permission metadata:', unresolvedIds);
+        }
       } else if (Array.isArray(freshUserData.permission_ids) && freshUserData.permission_ids.length === 0) {
-        // Empty array: user has no custom permissions (e.g. newly invited user)
-        // Fall back to role default permissions so the modal shows what they actually have
-        const roleIdForDefaults = matchingRole?.id;
-        if (roleIdForDefaults) {
-          try {
-            const rolePerms = await userService.getRolePermissions(roleIdForDefaults);
-            rolePerms.permission_codes.forEach(code => {
-              const perm = permissionsForMapping.find(p => p.code === code);
-              if (perm) {
-                currentPermissionIds.add(perm.id);
-              }
-            });
-            console.log('[EDIT USER] Loaded role default permissions (user has no custom permissions):', Array.from(currentPermissionIds));
-          } catch (e) {
-            console.warn('[EDIT USER] Failed to load role defaults:', e);
-          }
+        // Empty array: either user has no custom permissions (new user) or GET query failed.
+        // Prefer the list-cached permission_ids (from loadUsers) if available — these are
+        // more accurate because loadUsers ran after the last save. Only fall back to role
+        // defaults when the list also has no data (truly new user with no saved permissions).
+        const listPermIds = user.permission_ids;
+        if (listPermIds && listPermIds.length > 0) {
+          listPermIds.forEach((id: number) => currentPermissionIds.add(id));
+          console.log('[EDIT USER] GET returned empty — using list-cached permission_ids:', Array.from(currentPermissionIds));
         } else {
-          console.log('[EDIT USER] No role ID available, showing empty permissions');
+          // Truly new user: no saved permissions anywhere, fall back to role defaults
+          const roleIdForDefaults = matchingRole?.id;
+          if (roleIdForDefaults) {
+            try {
+              const rolePerms = await userService.getRolePermissions(roleIdForDefaults);
+              rolePerms.permission_codes.forEach(code => {
+                const perm = permissionsForMapping.find(p => p.code === code);
+                if (perm) {
+                  currentPermissionIds.add(perm.id);
+                }
+              });
+              console.log('[EDIT USER] Loaded role default permissions (user has no custom permissions):', Array.from(currentPermissionIds));
+            } catch (e) {
+              console.warn('[EDIT USER] Failed to load role defaults:', e);
+            }
+          } else {
+            console.log('[EDIT USER] No role ID available, showing empty permissions');
+          }
         }
       } else {
         // Fallback: Map user's current permissions (boolean fields) to permission IDs if permission_ids not available
@@ -1525,6 +1361,12 @@ export default function UserManagement() {
         if (perm.code === 'bulk_operations:execute' && freshUserData.permissions.can_bulk_operations) hasPermission = true;
         if (perm.code === 'export:execute' && freshUserData.permissions.can_export) hasPermission = true;
         if (perm.code === 'api:access' && freshUserData.permissions.can_api_access) hasPermission = true;
+        if (perm.code === 'teams:view' && freshUserData.permissions.can_view_teams) hasPermission = true;
+        if (perm.code === 'teams:create' && freshUserData.permissions.can_create_teams) hasPermission = true;
+        if (perm.code === 'teams:update' && freshUserData.permissions.can_update_teams) hasPermission = true;
+        if (perm.code === 'teams:delete' && freshUserData.permissions.can_delete_teams) hasPermission = true;
+        if (perm.code === 'teams:view_reports' && freshUserData.permissions.can_view_team_usage) hasPermission = true;
+        if (perm.code === 'teams:export' && freshUserData.permissions.can_export) hasPermission = true;
 
         if (hasPermission) {
           currentPermissionIds.add(perm.id);
@@ -1541,10 +1383,21 @@ export default function UserManagement() {
       setEditOriginalRoleId(matchingRole?.id || null);
 
       // Also initialize permission codes based on permission IDs
+      // Only include codes that are recognized in CUSTOM_PERMISSION_CATEGORIES to prevent
+      // legacy/unmapped codes from persisting silently through saves.
+      const recognizedCodes = new Set<string>();
+      CUSTOM_PERMISSION_CATEGORIES.forEach(cat => {
+        if (cat.viewCode) recognizedCodes.add(cat.viewCode);
+        cat.actions?.forEach(a => recognizedCodes.add(a.code));
+        cat.subCategories?.forEach(sub => {
+          if (sub.viewCode) recognizedCodes.add(sub.viewCode);
+          sub.actions?.forEach(a => recognizedCodes.add(a.code));
+        });
+      });
       const currentPermissionCodes = new Set<string>();
       currentPermissionIds.forEach(id => {
         const perm = permissionsForMapping.find(p => p.id === id);
-        if (perm) {
+        if (perm && recognizedCodes.has(perm.code)) {
           currentPermissionCodes.add(perm.code);
         }
       });
@@ -1573,7 +1426,13 @@ export default function UserManagement() {
   };
 
   const handleDeleteUser = async (id: string) => {
-    if (!confirm('Are you sure you want to deactivate this user?')) {
+    if (!await dialog.confirm({
+      title: 'Deactivate User',
+      message: 'Are you sure you want to deactivate this user?',
+      variant: 'warning',
+      confirmText: 'Deactivate',
+      cancelText: 'Cancel',
+    })) {
       return;
     }
 
@@ -1613,6 +1472,12 @@ export default function UserManagement() {
   };
 
   const handleToggleActive = async (user: ApiUser) => {
+    // Pre-check: if activating and already at limit, show clear message
+    if (!user.is_active && isAtLimit) {
+      toast.error('User limit exceeded. Please upgrade your plan to activate more users.');
+      return;
+    }
+
     try {
       const endpoint = user.is_active ? 'deactivate' : 'activate';
       const response = await fetch(`${API_URL}/users/${user.id}/${endpoint}`, {
@@ -1647,8 +1512,71 @@ export default function UserManagement() {
       loadUsers();
     } catch (error: any) {
       console.error('Error toggling user status:', error);
-      toast.error(error.message || 'Failed to update user status');
+      const isNetworkError = error.message === 'Failed to fetch' || error.name === 'TypeError';
+      toast.error(isNetworkError ? 'Unable to update user status. Please check your connection and try again.' : (error.message || 'Failed to update user status'));
     }
+  };
+
+  const handleDeactivateExcessUsers = async (countToDeactivate: number) => {
+    if (!await dialog.confirm({
+      title: 'User Limit Exceeded',
+      message: `This will deactivate the last created ${countToDeactivate} user(s) to bring your account back within the plan limit.`,
+      variant: 'warning',
+      confirmText: 'Deactivate Users',
+      cancelText: 'Cancel',
+    })) return;
+
+    // Exclude owners and the currently logged-in user from auto-deactivation
+    const eligible = users.filter(u =>
+      u.is_active &&
+      u.role !== 'tenant_admin' &&
+      u.email !== currentUser?.email
+    );
+
+    // Sort descending by numeric part of user_display_id so the most recently created
+    // users are deactivated first (e.g. US-004 is newer than US-003).
+    const sorted = [...eligible].sort((a, b) => {
+      const numA = parseInt(a.user_display_id?.replace(/\D/g, '') || '0', 10);
+      const numB = parseInt(b.user_display_id?.replace(/\D/g, '') || '0', 10);
+      return numB - numA;
+    });
+
+    const toDeactivate = sorted.slice(0, countToDeactivate);
+
+    if (toDeactivate.length === 0) {
+      toast.error('No eligible users to deactivate automatically. Please deactivate users manually.');
+      return;
+    }
+
+    const loadingId = 'deactivate-excess';
+    toast.loading(`Deactivating ${toDeactivate.length} user(s)...`, { id: loadingId });
+
+    let succeeded = 0;
+    let failed = 0;
+
+    for (const u of toDeactivate) {
+      try {
+        const res = await fetch(`${API_URL}/users/${u.id}/deactivate`, {
+          method: 'POST',
+          headers: { 'Authorization': `Bearer ${localStorage.getItem('accessToken')}` },
+        });
+        if (res.ok) {
+          succeeded++;
+        } else {
+          failed++;
+        }
+      } catch {
+        failed++;
+      }
+    }
+
+    toast.dismiss(loadingId);
+    if (succeeded > 0) toast.success(`${succeeded} user(s) deactivated successfully`);
+    if (failed > 0) toast.error(`${failed} user(s) could not be deactivated`);
+
+    loadUsers();
+    refreshLimits();
+    setSeatQuotaRefreshTrigger(prev => prev + 1);
   };
 
   const handleUpdateUser = async () => {
@@ -1828,18 +1756,18 @@ export default function UserManagement() {
 
       toast.success('User updated successfully');
 
-      // If the updated user is the current logged-in user, refresh their session
-      // This ensures permission changes take effect immediately without logout/login
-      if (currentUser && editingUser.id === currentUser.id) {
-        console.log('[UserManagement] Updated user is current user, refreshing session...');
-        await refreshUser();
-        console.log('[UserManagement] Current user session refreshed');
-      }
+      // Refresh permission catalog too, because backend may have backfilled
+      // missing tenant permission rows while saving.
+      await loadAllPermissions();
 
       resetEditModal();
 
-      // Also refresh the list from server to ensure consistency
-      loadUsers();
+      // Refresh current user's session unconditionally — handles WebSocket failures
+      // where the permission-updated push never reached the affected user's browser.
+      // Small delay lets the backend finish RBAC sync before we re-fetch.
+      setTimeout(() => {
+        Promise.all([refreshUser(), loadUsers()]);
+      }, 300);
     } catch (error: any) {
       console.error('Error updating user:', error);
 
@@ -1856,13 +1784,23 @@ export default function UserManagement() {
     }
   };
 
-  const formatDate = (dateStr?: string) => {
-    if (!dateStr || dateStr === '-') return '-';
-    try {
-      return new Date(dateStr).toLocaleDateString();
-    } catch {
-      return dateStr;
+
+  // Returns false if a permission category or sub-category is for a feature not in the tenant's plan
+  const isCategoryVisible = (categoryId: string, subCategoryName?: string): boolean => {
+    // Sub-category gating (Subscription & Billing / Settings sub-categories)
+    if (subCategoryName) {
+      if (subCategoryName === 'API Management') return hasPlanFeature('api_access');
+      return true;
     }
+    // Top-level category gating
+    if (categoryId === 'resume_scoring') return hasPlanFeature('resume_scoring');
+    if (categoryId === 'ai_talent_match') return hasPlanFeature('ai_talent_match');
+    if (categoryId === 'my_resumes') return hasPlanFeature('resume_upload');
+    if (categoryId === 'internal_database') return hasPlanFeature('resume_upload');
+    if (categoryId === 'assessments') return hasPlanFeature('assessment');
+    if (categoryId === 'ai_interviews') return hasPlanFeature('ai_interview');
+    if (categoryId === 'teams') return hasPlanFeature('teams');
+    return true;
   };
 
   return (
@@ -1893,34 +1831,38 @@ export default function UserManagement() {
             <button
               onClick={() => {
                 if (isAtLimit) {
-                  toast.error('User limit reached. Please upgrade your plan or deactivate existing users.');
+                  if (isTrial) {
+                    toast.error('User limit reached. Add-on seat purchases are only available for paid subscriptions. Please upgrade your plan.');
+                  } else {
+                    setShowAddSeatsModal(true);
+                  }
                   return;
                 }
                 setIsCreateModalOpen(true);
               }}
-              disabled={isAtLimit}
               className={`flex items-center gap-2 px-4 py-2.5 rounded-lg transition-colors shadow-md ${
                 isAtLimit
-                  ? 'bg-gray-400 text-gray-200 cursor-not-allowed'
+                  ? 'bg-red-600 text-white hover:bg-red-700'
                   : 'bg-gray-800 text-white hover:bg-gray-700'
               }`}
             >
               <Plus className="w-5 h-5" />
-              Add User
+              {isAtLimit && !isTrial ? 'Buy More Seats' : 'Add User'}
             </button>
           </div>
         </div>
 
-        {/* RBAC01: User Limits - always visible */}
-        <div className="mt-4 sm:mt-6 space-y-3 sm:space-y-4">
-          <UserLimits compact refreshTrigger={seatQuotaRefreshTrigger} />
-          {/* Addon card - only shows when quota exhausted */}
-          <SeatQuotaCard
-            onRefresh={() => { loadUsers(); refreshLimits(); }}
-            compact
-            refreshTrigger={seatQuotaRefreshTrigger}
-          />
-        </div>
+        {/* Addon card - only shows when quota exhausted, hidden for trial users */}
+        {!isTrial && (
+          <div className="mt-4 sm:mt-6">
+            <SeatQuotaCard
+              onRefresh={() => { loadUsers(); refreshLimits(); }}
+              onDeactivateExcess={handleDeactivateExcessUsers}
+              compact
+              refreshTrigger={seatQuotaRefreshTrigger}
+            />
+          </div>
+        )}
       </div>
 
       {/* Search Bar */}
@@ -1939,9 +1881,62 @@ export default function UserManagement() {
 
       {/* Stats Cards */}
       <div className="grid grid-cols-3 gap-3 sm:gap-4 lg:gap-6 mb-6 sm:mb-8">
+        {/* Total Users card with quota breakdown */}
         <div className="bg-white rounded-xl shadow-sm border border-gray-200 p-3 sm:p-4 lg:p-6">
           <p className="text-xs sm:text-sm text-gray-600">Total Users</p>
-          <p className="text-xl sm:text-2xl lg:text-3xl font-semibold text-gray-900 mt-1">{users.length}</p>
+          <div className="flex items-baseline gap-1 mt-1">
+            <p className="text-xl sm:text-2xl lg:text-3xl font-semibold text-gray-900">
+              {limits?.current_users ?? users.length}
+            </p>
+            <span className="text-sm text-gray-400">
+              / {limits?.max_users === -1 ? '∞' : (limits?.max_users ?? '—')}
+            </span>
+          </div>
+          {/* Progress bar */}
+          {limits && limits.max_users > 0 && (
+            <div className="mt-2">
+              <div className="w-full h-1.5 bg-gray-100 rounded-full overflow-hidden">
+                <div
+                  className={`h-full rounded-full transition-all duration-500 ${
+                    isAtLimit
+                      ? 'bg-gradient-to-r from-red-400 to-red-600'
+                      : limits.approaching_limit
+                        ? 'bg-gradient-to-r from-amber-400 to-amber-500'
+                        : 'bg-gradient-to-r from-gray-400 to-gray-600'
+                  }`}
+                  style={{ width: `${Math.min(limits.usage_percentage, 100)}%` }}
+                />
+              </div>
+              {/* Plan Limit / Add-ons breakdown */}
+              <div className="mt-2 space-y-1">
+                <div className="flex items-center justify-between text-xs">
+                  <span className="flex items-center gap-1 text-gray-500">
+                    <span className="w-1.5 h-1.5 rounded-full bg-gray-400 flex-shrink-0" />
+                    Plan Limit
+                  </span>
+                  <span className="font-semibold text-gray-700">
+                    {(() => {
+                      const sl = quotaData?.quotas?.max_seats?.subscription?.limit;
+                      return sl === 'unlimited' || sl === -1 ? '∞' : (sl ?? limits.max_users);
+                    })()}
+                  </span>
+                </div>
+                <div className="flex items-center justify-between text-xs">
+                  <span className="flex items-center gap-1 text-gray-500">
+                    <span className="w-1.5 h-1.5 rounded-full bg-gray-300 flex-shrink-0" />
+                    Add-ons
+                  </span>
+                  {(quotaData?.quotas?.max_seats?.addon?.total_purchased ?? 0) > 0 ? (
+                    <span className="font-semibold text-gray-700">
+                      {quotaData?.quotas?.max_seats?.addon?.total_purchased}
+                    </span>
+                  ) : (
+                    <span className="text-gray-400 italic text-[10px]">None purchased</span>
+                  )}
+                </div>
+              </div>
+            </div>
+          )}
         </div>
         <div className="bg-white rounded-xl shadow-sm border border-gray-200 p-3 sm:p-4 lg:p-6">
           <p className="text-xs sm:text-sm text-gray-600">Active Users</p>
@@ -1967,6 +1962,9 @@ export default function UserManagement() {
           <table className="w-full">
             <thead className="bg-gray-50 border-b border-gray-200">
               <tr>
+                <th className="px-3 sm:px-4 lg:px-6 py-2.5 sm:py-3 lg:py-4 text-left text-xs font-medium text-gray-500 uppercase tracking-wider hidden sm:table-cell whitespace-nowrap">
+                  User ID
+                </th>
                 <th className="px-3 sm:px-4 lg:px-6 py-2.5 sm:py-3 lg:py-4 text-left text-xs font-medium text-gray-500 uppercase tracking-wider">
                   User
                 </th>
@@ -1990,6 +1988,15 @@ export default function UserManagement() {
             <tbody className="divide-y divide-gray-200">
               {filteredUsers.map((user) => (
                 <tr key={user.id} className="hover:bg-gray-50">
+                  <td className="px-3 sm:px-4 lg:px-6 py-2.5 sm:py-3 lg:py-4 hidden sm:table-cell">
+                    {user.user_display_id ? (
+                      <span className="px-2 py-0.5 text-[10px] sm:text-xs font-mono font-medium bg-gray-100 text-gray-700 rounded">
+                        {user.user_display_id}
+                      </span>
+                    ) : (
+                      <span className="text-[10px] sm:text-xs text-gray-400">—</span>
+                    )}
+                  </td>
                   <td className="px-3 sm:px-4 lg:px-6 py-2.5 sm:py-3 lg:py-4">
                     <div className="flex items-center gap-2 sm:gap-3">
                       <div className={`w-8 h-8 sm:w-10 sm:h-10 rounded-full flex items-center justify-center flex-shrink-0 ${
@@ -2069,7 +2076,7 @@ export default function UserManagement() {
                   <td className="px-3 sm:px-4 lg:px-6 py-2.5 sm:py-3 lg:py-4 hidden lg:table-cell">
                     <div className="flex items-center gap-2 text-sm text-gray-500">
                       <Calendar className="w-4 h-4" />
-                      {formatDate(user.last_login)}
+                      {formatIST(user.last_login)}
                     </div>
                   </td>
                   <td className="px-3 sm:px-4 lg:px-6 py-2.5 sm:py-3 lg:py-4">
@@ -2229,6 +2236,14 @@ export default function UserManagement() {
                         {role.description && (
                           <p className="text-xs text-gray-500 mt-1 line-clamp-1">{role.description}</p>
                         )}
+                        <button
+                          type="button"
+                          onClick={(e) => handleViewRolePopup(role, e)}
+                          className="mt-2 flex items-center gap-1 text-xs text-blue-500 hover:text-blue-700 transition-colors"
+                        >
+                          <Eye className="w-3 h-3" />
+                          View Permissions
+                        </button>
                       </button>
                     );
                   })}
@@ -2240,8 +2255,8 @@ export default function UserManagement() {
                 )}
               </div>
 
-              {/* Role Permissions - Read-only display of what the selected role has */}
-              {selectedRoleId && (
+              {/* Role Permissions section removed — use "View Permissions" on each role card */}
+              {false && selectedRoleId && (
                 <div>
                   <div className="flex items-center justify-between mb-2">
                     <label className="block text-sm font-medium text-gray-700">
@@ -2259,6 +2274,9 @@ export default function UserManagement() {
                   ) : (
                     <div className="space-y-3 max-h-[250px] overflow-y-auto border border-gray-200 rounded-lg p-3 bg-gray-50">
                       {CUSTOM_PERMISSION_CATEGORIES.map(category => {
+                        // Hide categories for features not in the tenant's plan
+                        if (!isCategoryVisible(category.id)) return null;
+
                         // Check if any permission in this category is selected
                         const hasAnyPermission = () => {
                           if (category.actions) {
@@ -2432,8 +2450,11 @@ export default function UserManagement() {
                       <span className="ml-2 text-sm text-gray-400">Loading permissions...</span>
                     </div>
                   ) : (
-                    <div className="space-y-1">
+                    <div className="space-y-4">
                       {CUSTOM_PERMISSION_CATEGORIES.map(category => {
+                        // Hide categories for features not in the tenant's plan
+                        if (!isCategoryVisible(category.id)) return null;
+
                         // Pure codes-only toggle — no dual-state sync needed
                         const toggleCode = (code: string) => {
                           if (editSelectedPermissionCodes.has(code)) {
@@ -2473,8 +2494,12 @@ export default function UserManagement() {
                               next.add(code);
                               // Auto-enable viewCode
                               if (category.viewCode) next.add(category.viewCode);
-                              // Handle dependencies
-                              deps.forEach(dep => next.add(dep));
+                              // Handle dependencies — also enable each dep's category viewCode
+                              deps.forEach(dep => {
+                                next.add(dep);
+                                const depViewCode = getCategoryViewCodeFor(dep);
+                                if (depViewCode) next.add(depViewCode);
+                              });
                               return next;
                             });
                             // Notify admin which dependencies were auto-enabled
@@ -2492,6 +2517,30 @@ export default function UserManagement() {
                           : true;
 
                         const toggleCategory = () => {
+                          if (isCategoryActive) {
+                            // Block if any code in this category is required by another active permission
+                            const allCategoryCodes = [
+                              ...(category.viewCode ? [category.viewCode] : []),
+                              ...(category.actions?.map(a => a.code) || []),
+                              ...(category.subCategories?.flatMap(s => [
+                                ...(s.viewCode ? [s.viewCode] : []),
+                                ...s.actions.map(a => a.code),
+                              ]) || []),
+                            ];
+                            const blockerNames = [
+                              ...new Set(
+                                allCategoryCodes.flatMap(c =>
+                                  getBlockingPermissions(c, editSelectedPermissionCodes)
+                                )
+                              ),
+                            ];
+                            if (blockerNames.length > 0) {
+                              toast.warning(
+                                `Cannot disable "${category.name}" — it's required by ${blockerNames.join(', ')}. Disable that permission first.`
+                              );
+                              return;
+                            }
+                          }
                           setEditSelectedPermissionCodes(prev => {
                             const next = new Set(prev);
                             if (isCategoryActive) {
@@ -2510,213 +2559,252 @@ export default function UserManagement() {
                           });
                         };
 
+                        // Badge color + letter derived from permission code action segment
+                        const getActionBadge = (code: string) => {
+                          const action = code.split(':').pop() || '';
+                          if (action === 'read') return { cls: 'bg-blue-100 text-blue-600', letter: 'R' };
+                          if (action === 'create') return { cls: 'bg-green-100 text-green-600', letter: 'C' };
+                          if (action === 'update') return { cls: 'bg-yellow-100 text-yellow-600', letter: 'U' };
+                          if (action === 'delete') return { cls: 'bg-red-100 text-red-600', letter: 'D' };
+                          return { cls: 'bg-purple-100 text-purple-600', letter: (action[0] || 'A').toUpperCase() };
+                        };
+
+                        const allCodes = [
+                          ...(category.viewCode ? [category.viewCode] : []),
+                          ...(category.actions?.map(a => a.code) || []),
+                          ...(category.subCategories?.flatMap(s => [
+                            ...(s.viewCode ? [s.viewCode] : []),
+                            ...s.actions.map(a => a.code),
+                          ]) || []),
+                        ];
+                        const selectedCount = allCodes.filter(c => editSelectedPermissionCodes.has(c)).length;
+
                         return (
-                          <div
-                            key={category.id}
-                            className={`rounded-lg border transition-colors ${
-                              isCategoryActive ? 'border-gray-200 bg-white' : 'border-gray-100 bg-gray-50/50'
-                            }`}
-                          >
-                            {/* Category Header */}
+                          <div key={category.id} className="border border-gray-200 rounded-lg overflow-hidden">
+                            {/* Module Header */}
                             <div
-                              className="flex items-center justify-between px-3 sm:px-4 py-2 sm:py-2.5 cursor-pointer select-none"
+                              className="bg-gray-100 px-3 sm:px-4 py-2 border-b border-gray-200 flex items-center justify-between select-none"
                               onClick={category.viewCode ? toggleCategory : undefined}
+                              style={category.viewCode ? { cursor: 'pointer' } : undefined}
                             >
                               <div className="flex items-center gap-3">
                                 {category.viewCode && (
-                                  <div className={`w-8 h-[18px] rounded-full relative transition-colors ${isCategoryActive ? 'bg-gray-900' : 'bg-gray-300'}`}>
+                                  <div className={`w-8 h-[18px] rounded-full relative transition-colors flex-shrink-0 ${isCategoryActive ? 'bg-gray-900' : 'bg-gray-300'}`}>
                                     <div className={`absolute top-[2px] w-[14px] h-[14px] rounded-full bg-white shadow-sm transition-transform ${isCategoryActive ? 'left-[17px]' : 'left-[2px]'}`} />
                                   </div>
                                 )}
-                                <span className={`text-sm font-medium ${isCategoryActive ? 'text-gray-900' : 'text-gray-400'}`}>
-                                  {category.name}
-                                </span>
+                                <h4 className={`font-semibold capitalize text-xs sm:text-sm ${isCategoryActive ? 'text-gray-900' : 'text-gray-400'}`}>
+                                  {category.name} ({allCodes.length})
+                                </h4>
                                 {category.isMenuToggle && isCategoryActive && (
                                   <span className="text-[10px] text-emerald-600 bg-emerald-50 px-1.5 py-0.5 rounded-full font-medium">
                                     Menu
                                   </span>
                                 )}
                               </div>
-                              {isCategoryActive && (
-                                <span className="text-[10px] text-gray-400">
-                                  {[
-                                    ...(category.actions || []),
-                                    ...(category.subCategories?.flatMap(s => s.actions) || []),
-                                  ].filter(a => editSelectedPermissionCodes.has(a.code)).length} selected
-                                </span>
-                              )}
+                              <span className="text-[10px] text-gray-500">{selectedCount} selected</span>
                             </div>
 
-                            {/* Action Pills - shown when category is active */}
-                            {isCategoryActive && (
-                              <div className="px-3 sm:px-4 pb-2.5 sm:pb-3 space-y-2 sm:space-y-2.5">
-                                {/* View pill for categories with only sub-categories (no direct actions) */}
-                                {(!category.actions || category.actions.length === 0) && category.viewCode && editSelectedPermissionCodes.has(category.viewCode) && (
-                                  <div className="flex flex-wrap gap-1.5">
-                                    <span className="px-3 py-1 rounded-md text-xs font-medium bg-emerald-600 text-white">
-                                      View
-                                    </span>
+                            {/* Permission Cards Grid */}
+                            <div className="p-2 sm:p-4 grid grid-cols-1 md:grid-cols-2 gap-2 sm:gap-3">
+                              {/* View card */}
+                              {category.viewCode && (() => {
+                                const badge = getActionBadge(category.viewCode);
+                                const isOn = editSelectedPermissionCodes.has(category.viewCode);
+                                return (
+                                  <div
+                                    key={category.viewCode}
+                                    onClick={() => toggleCode(category.viewCode!)}
+                                    className={`flex items-start gap-2 sm:gap-3 p-2 sm:p-3 rounded-lg border cursor-pointer transition-all select-none ${isOn ? 'bg-gray-50 border-gray-200' : 'bg-gray-50/50 border-gray-100 opacity-40 hover:opacity-70 hover:border-gray-200'}`}
+                                  >
+                                    <div className={`w-6 h-6 sm:w-8 sm:h-8 rounded flex items-center justify-center flex-shrink-0 ${badge.cls}`}>
+                                      <span className="text-[10px] sm:text-xs font-bold">{badge.letter}</span>
+                                    </div>
+                                    <div className="flex-1 min-w-0">
+                                      <div className="font-medium text-xs sm:text-sm text-gray-900">View {category.name}</div>
+                                    </div>
                                   </div>
-                                )}
-                                {/* Direct actions with View pill */}
-                                {category.actions && category.actions.length > 0 && (
-                                  <div className="flex flex-wrap gap-1.5">
-                                    {/* Show View pill when viewCode is active */}
-                                    {category.viewCode && editSelectedPermissionCodes.has(category.viewCode) && (
-                                      <span className="px-3 py-1 rounded-md text-xs font-medium bg-emerald-600 text-white">
-                                        View
+                                );
+                              })()}
+                              {/* Direct action cards */}
+                              {category.actions?.map(action => {
+                                const badge = getActionBadge(action.code);
+                                const isOn = editSelectedPermissionCodes.has(action.code);
+                                return (
+                                  <div
+                                    key={action.code}
+                                    onClick={() => toggleCode(action.code)}
+                                    className={`flex items-start gap-2 sm:gap-3 p-2 sm:p-3 rounded-lg border cursor-pointer transition-all select-none ${isOn ? 'bg-gray-50 border-gray-200' : 'bg-gray-50/50 border-gray-100 opacity-40 hover:opacity-70 hover:border-gray-200'}`}
+                                  >
+                                    <div className={`w-6 h-6 sm:w-8 sm:h-8 rounded flex items-center justify-center flex-shrink-0 ${badge.cls}`}>
+                                      <span className="text-[10px] sm:text-xs font-bold">{badge.letter}</span>
+                                    </div>
+                                    <div className="flex-1 min-w-0">
+                                      <div className="font-medium text-xs sm:text-sm text-gray-900">{action.label}</div>
+                                    </div>
+                                  </div>
+                                );
+                              })}
+                            </div>
+
+                            {/* Sub-categories */}
+                            {category.subCategories?.map(sub => {
+                              if (!isCategoryVisible(category.id, sub.name)) return null;
+
+                              const isSubActive = sub.viewCode
+                                ? editSelectedPermissionCodes.has(sub.viewCode) || sub.actions.some(a => editSelectedPermissionCodes.has(a.code))
+                                : sub.actions.some(a => editSelectedPermissionCodes.has(a.code));
+
+                              const toggleSub = () => {
+                                setEditSelectedPermissionCodes(prev => {
+                                  const next = new Set(prev);
+                                  if (isSubActive) {
+                                    if (sub.viewCode) next.delete(sub.viewCode);
+                                    sub.actions.forEach(a => next.delete(a.code));
+                                    if (category.viewCode) {
+                                      const anyOtherSub = category.subCategories?.some(s =>
+                                        s !== sub && (
+                                          (s.viewCode && next.has(s.viewCode)) ||
+                                          s.actions.some(a => next.has(a.code))
+                                        )
+                                      );
+                                      const anyDirectAction = category.actions?.some(a => next.has(a.code));
+                                      if (!anyOtherSub && !anyDirectAction) {
+                                        next.delete(category.viewCode);
+                                      }
+                                    }
+                                  } else {
+                                    if (sub.viewCode) {
+                                      next.add(sub.viewCode);
+                                    } else {
+                                      sub.actions.forEach(a => next.add(a.code));
+                                    }
+                                    if (category.viewCode) next.add(category.viewCode);
+                                  }
+                                  return next;
+                                });
+                              };
+
+                              const subAllCodes = [
+                                ...(sub.viewCode ? [sub.viewCode] : []),
+                                ...sub.actions.map(a => a.code),
+                              ];
+                              const subSelectedCount = subAllCodes.filter(c => editSelectedPermissionCodes.has(c)).length;
+
+                              return (
+                                <div key={sub.name} className="border-t border-gray-100">
+                                  {/* Sub-category header */}
+                                  <div
+                                    className="px-3 sm:px-4 py-1.5 bg-gray-50 flex items-center justify-between cursor-pointer select-none"
+                                    onClick={toggleSub}
+                                  >
+                                    <div className="flex items-center gap-2">
+                                      <div className={`w-6 h-[14px] rounded-full relative transition-colors flex-shrink-0 ${isSubActive ? 'bg-gray-700' : 'bg-gray-300'}`}>
+                                        <div className={`absolute top-[2px] w-[10px] h-[10px] rounded-full bg-white shadow-sm transition-transform ${isSubActive ? 'left-[13px]' : 'left-[2px]'}`} />
+                                      </div>
+                                      <span className={`text-xs font-medium ${isSubActive ? 'text-gray-700' : 'text-gray-400'}`}>
+                                        {sub.name} ({subAllCodes.length})
                                       </span>
-                                    )}
-                                    {category.actions.map(action => {
+                                    </div>
+                                    <span className="text-[10px] text-gray-400">{subSelectedCount} selected</span>
+                                  </div>
+                                  {/* Sub-category cards */}
+                                  <div className="p-2 sm:p-4 grid grid-cols-1 md:grid-cols-2 gap-2 sm:gap-3">
+                                    {sub.viewCode && (() => {
+                                      const badge = getActionBadge(sub.viewCode);
+                                      const isOn = editSelectedPermissionCodes.has(sub.viewCode);
+                                      return (
+                                        <div
+                                          key={sub.viewCode}
+                                          onClick={() => {
+                                            if (editSelectedPermissionCodes.has(sub.viewCode!)) {
+                                              const blockers = getBlockingPermissions(sub.viewCode!, editSelectedPermissionCodes);
+                                              if (blockers.length > 0) {
+                                                toast.warning(`Cannot disable "${getPermissionDisplayName(sub.viewCode!)}" — it's required by ${blockers.join(', ')}. Disable that permission first.`);
+                                                return;
+                                              }
+                                              setEditSelectedPermissionCodes(prev => { const next = new Set(prev); next.delete(sub.viewCode!); return next; });
+                                            } else {
+                                              setEditSelectedPermissionCodes(prev => { const next = new Set(prev); next.add(sub.viewCode!); if (category.viewCode) next.add(category.viewCode); return next; });
+                                            }
+                                          }}
+                                          className={`flex items-start gap-2 sm:gap-3 p-2 sm:p-3 rounded-lg border cursor-pointer transition-all select-none ${isOn ? 'bg-gray-50 border-gray-200' : 'bg-gray-50/50 border-gray-100 opacity-40 hover:opacity-70 hover:border-gray-200'}`}
+                                        >
+                                          <div className={`w-6 h-6 sm:w-8 sm:h-8 rounded flex items-center justify-center flex-shrink-0 ${badge.cls}`}>
+                                            <span className="text-[10px] sm:text-xs font-bold">{badge.letter}</span>
+                                          </div>
+                                          <div className="flex-1 min-w-0">
+                                            <div className="font-medium text-xs sm:text-sm text-gray-900">View {sub.name}</div>
+                                          </div>
+                                        </div>
+                                      );
+                                    })()}
+                                    {sub.actions.map(action => {
+                                      const badge = getActionBadge(action.code);
                                       const isOn = editSelectedPermissionCodes.has(action.code);
                                       return (
-                                        <button
+                                        <div
                                           key={action.code}
-                                          type="button"
-                                          onClick={() => toggleCode(action.code)}
-                                          className={`px-3 py-1 rounded-md text-xs font-medium transition-all ${
-                                            isOn
-                                              ? 'bg-gray-900 text-white'
-                                              : 'bg-gray-100 text-gray-500 hover:bg-gray-200 hover:text-gray-700'
-                                          }`}
+                                          onClick={() => {
+                                            if (editSelectedPermissionCodes.has(action.code)) {
+                                              const blockers = getBlockingPermissions(action.code, editSelectedPermissionCodes);
+                                              if (blockers.length > 0) {
+                                                toast.warning(`Cannot disable "${getPermissionDisplayName(action.code)}" — it's required by ${blockers.join(', ')}. Disable that permission first.`);
+                                                return;
+                                              }
+                                              setEditSelectedPermissionCodes(prev => {
+                                                const next = new Set(prev);
+                                                next.delete(action.code);
+                                                if (sub.viewCode && !sub.actions.some(a => a.code !== action.code && next.has(a.code))) {
+                                                  next.delete(sub.viewCode);
+                                                }
+                                                if (category.viewCode) {
+                                                  const anyLeft = [
+                                                    ...(category.actions || []),
+                                                    ...(category.subCategories?.flatMap(s => s.actions) || []),
+                                                  ].some(a => a.code !== action.code && next.has(a.code));
+                                                  if (!anyLeft) next.delete(category.viewCode);
+                                                }
+                                                return next;
+                                              });
+                                            } else {
+                                              const deps = getPermissionDependencies(action.code);
+                                              const newlyEnabled = deps.filter(dep => !editSelectedPermissionCodes.has(dep));
+                                              setEditSelectedPermissionCodes(prev => {
+                                                const next = new Set(prev);
+                                                next.add(action.code);
+                                                if (sub.viewCode) next.add(sub.viewCode);
+                                                if (category.viewCode) next.add(category.viewCode);
+                                                // Also enable each dep's category viewCode
+                                                deps.forEach(dep => {
+                                                  next.add(dep);
+                                                  const depViewCode = getCategoryViewCodeFor(dep);
+                                                  if (depViewCode) next.add(depViewCode);
+                                                });
+                                                return next;
+                                              });
+                                              if (newlyEnabled.length > 0) {
+                                                const depLabels = newlyEnabled.map(d => getPermissionDisplayName(d)).join(' and ');
+                                                toast.info(`"${depLabels}" auto-enabled — required for "${getPermissionDisplayName(action.code)}"`);
+                                              }
+                                            }
+                                          }}
+                                          className={`flex items-start gap-2 sm:gap-3 p-2 sm:p-3 rounded-lg border cursor-pointer transition-all select-none ${isOn ? 'bg-gray-50 border-gray-200' : 'bg-gray-50/50 border-gray-100 opacity-40 hover:opacity-70 hover:border-gray-200'}`}
                                         >
-                                          {action.label}
-                                        </button>
+                                          <div className={`w-6 h-6 sm:w-8 sm:h-8 rounded flex items-center justify-center flex-shrink-0 ${badge.cls}`}>
+                                            <span className="text-[10px] sm:text-xs font-bold">{badge.letter}</span>
+                                          </div>
+                                          <div className="flex-1 min-w-0">
+                                            <div className="font-medium text-xs sm:text-sm text-gray-900">{action.label}</div>
+                                            <div className="text-[10px] sm:text-xs text-gray-500 font-mono truncate">{action.code}</div>
+                                          </div>
+                                        </div>
                                       );
                                     })}
                                   </div>
-                                )}
-
-                                {/* Sub-categories */}
-                                {category.subCategories?.map(sub => {
-                                  const isSubActive = sub.viewCode
-                                    ? editSelectedPermissionCodes.has(sub.viewCode) || sub.actions.some(a => editSelectedPermissionCodes.has(a.code))
-                                    : sub.actions.some(a => editSelectedPermissionCodes.has(a.code));
-
-                                  const toggleSub = () => {
-                                    setEditSelectedPermissionCodes(prev => {
-                                      const next = new Set(prev);
-                                      if (isSubActive) {
-                                        if (sub.viewCode) next.delete(sub.viewCode);
-                                        sub.actions.forEach(a => next.delete(a.code));
-                                        // Remove parent viewCode if no siblings active
-                                        if (category.viewCode) {
-                                          const anyOtherSub = category.subCategories?.some(s =>
-                                            s !== sub && (
-                                              (s.viewCode && next.has(s.viewCode)) ||
-                                              s.actions.some(a => next.has(a.code))
-                                            )
-                                          );
-                                          const anyDirectAction = category.actions?.some(a => next.has(a.code));
-                                          if (!anyOtherSub && !anyDirectAction) {
-                                            next.delete(category.viewCode);
-                                          }
-                                        }
-                                      } else {
-                                        // Enable sub: add viewCode if present, otherwise add all actions
-                                        if (sub.viewCode) {
-                                          next.add(sub.viewCode);
-                                        } else {
-                                          // No viewCode — enable all actions so pills become visible
-                                          sub.actions.forEach(a => next.add(a.code));
-                                        }
-                                        if (category.viewCode) next.add(category.viewCode);
-                                      }
-                                      return next;
-                                    });
-                                  };
-
-                                  return (
-                                    <div key={sub.name} className="pt-1">
-                                      <div className="flex items-center gap-2 mb-1.5">
-                                        <button
-                                          type="button"
-                                          onClick={toggleSub}
-                                          className={`w-6 h-[14px] rounded-full relative transition-colors flex-shrink-0 ${isSubActive ? 'bg-gray-700' : 'bg-gray-300'}`}
-                                        >
-                                          <div className={`absolute top-[2px] w-[10px] h-[10px] rounded-full bg-white shadow-sm transition-transform ${isSubActive ? 'left-[13px]' : 'left-[2px]'}`} />
-                                        </button>
-                                        <span className={`text-xs font-medium ${isSubActive ? 'text-gray-700' : 'text-gray-400'}`}>
-                                          {sub.name}
-                                        </span>
-                                      </div>
-                                      {isSubActive && (
-                                        <div className="flex flex-wrap gap-1.5 ml-8">
-                                          {/* Show View pill for sub-category when viewCode is active */}
-                                          {sub.viewCode && editSelectedPermissionCodes.has(sub.viewCode) && (
-                                            <span className="px-3 py-1 rounded-md text-xs font-medium bg-emerald-600 text-white">
-                                              View
-                                            </span>
-                                          )}
-                                          {sub.actions.map(action => {
-                                            const isOn = editSelectedPermissionCodes.has(action.code);
-                                            return (
-                                              <button
-                                                key={action.code}
-                                                type="button"
-                                                onClick={() => {
-                                                  if (editSelectedPermissionCodes.has(action.code)) {
-                                                    // Disabling — block if another enabled permission depends on this one
-                                                    const blockers = getBlockingPermissions(action.code, editSelectedPermissionCodes);
-                                                    if (blockers.length > 0) {
-                                                      toast.warning(
-                                                        `Cannot disable "${getPermissionDisplayName(action.code)}" — it's required by ${blockers.join(', ')}. Disable that permission first.`
-                                                      );
-                                                      return;
-                                                    }
-                                                    setEditSelectedPermissionCodes(prev => {
-                                                      const next = new Set(prev);
-                                                      next.delete(action.code);
-                                                      // Remove sub viewCode if no actions left
-                                                      if (sub.viewCode && !sub.actions.some(a => a.code !== action.code && next.has(a.code))) {
-                                                        next.delete(sub.viewCode);
-                                                      }
-                                                      // Remove parent viewCode if nothing left
-                                                      if (category.viewCode) {
-                                                        const anyLeft = [
-                                                          ...(category.actions || []),
-                                                          ...(category.subCategories?.flatMap(s => s.actions) || []),
-                                                        ].some(a => a.code !== action.code && next.has(a.code));
-                                                        if (!anyLeft) next.delete(category.viewCode);
-                                                      }
-                                                      return next;
-                                                    });
-                                                  } else {
-                                                    // Enabling — collect deps not yet enabled so we can notify
-                                                    const deps = getPermissionDependencies(action.code);
-                                                    const newlyEnabled = deps.filter(dep => !editSelectedPermissionCodes.has(dep));
-                                                    setEditSelectedPermissionCodes(prev => {
-                                                      const next = new Set(prev);
-                                                      next.add(action.code);
-                                                      if (sub.viewCode) next.add(sub.viewCode);
-                                                      if (category.viewCode) next.add(category.viewCode);
-                                                      deps.forEach(dep => next.add(dep));
-                                                      return next;
-                                                    });
-                                                    // Notify admin which dependencies were auto-enabled
-                                                    if (newlyEnabled.length > 0) {
-                                                      const depLabels = newlyEnabled.map(d => getPermissionDisplayName(d)).join(' and ');
-                                                      toast.info(`"${depLabels}" auto-enabled — required for "${getPermissionDisplayName(action.code)}"`);
-                                                    }
-                                                  }
-                                                }}
-                                                className={`px-3 py-1 rounded-md text-xs font-medium transition-all ${
-                                                  isOn
-                                                    ? 'bg-gray-800 text-white'
-                                                    : 'bg-gray-100 text-gray-500 hover:bg-gray-200 hover:text-gray-700'
-                                                }`}
-                                              >
-                                                {action.label}
-                                              </button>
-                                            );
-                                          })}
-                                        </div>
-                                      )}
-                                    </div>
-                                  );
-                                })}
-                              </div>
-                            )}
+                                </div>
+                              );
+                            })}
                           </div>
                         );
                       })}
@@ -2764,7 +2852,7 @@ export default function UserManagement() {
           userRole={featurePermissionUser.role as UserRole}
           isOpen={true}
           onClose={() => setFeaturePermissionUser(null)}
-          onUpdate={() => loadUsers()}
+          onUpdate={() => setTimeout(async () => { await refreshUser(); loadUsers(); }, 300)}
         />
       )}
 
@@ -2773,6 +2861,139 @@ export default function UserManagement() {
         isOpen={isDependencyMatrixOpen}
         onClose={() => setIsDependencyMatrixOpen(false)}
       />
+
+      {/* Add Seats Modal - opens when user limit is exhausted */}
+      <AddSeatsModal
+        isOpen={showAddSeatsModal}
+        onClose={() => setShowAddSeatsModal(false)}
+        currentSeats={limits?.current_users ?? users.length}
+        maxSeats={limits?.max_users ?? 0}
+        planName={limits?.plan_name ?? ''}
+        onSuccess={() => {
+          setShowAddSeatsModal(false);
+          setSeatQuotaRefreshTrigger(t => t + 1);
+          loadUsers();
+          refreshLimits();
+        }}
+      />
+
+      {/* View Role Permissions Popup */}
+      {viewingRolePopup && (
+        <div className="fixed inset-0 bg-black/50 flex items-center justify-center z-[60] p-4">
+          <div className="bg-white rounded-xl shadow-2xl max-w-[95vw] sm:max-w-lg md:max-w-2xl lg:max-w-4xl w-full max-h-[90vh] overflow-hidden flex flex-col">
+            {/* Header */}
+            <div className="bg-gradient-to-r from-blue-500 to-blue-600 px-4 sm:px-6 py-3 sm:py-4 flex items-center justify-between gap-3">
+              <div className="flex items-center gap-2 sm:gap-3 min-w-0 flex-1">
+                <div className="w-8 h-8 sm:w-10 sm:h-10 rounded-full bg-white/20 flex items-center justify-center flex-shrink-0">
+                  <Eye className="w-4 h-4 sm:w-5 sm:h-5 text-white" />
+                </div>
+                <div className="min-w-0">
+                  <h2 className="text-base sm:text-xl font-bold text-white truncate">{viewingRolePopup.name}</h2>
+                  <p className="text-blue-100 text-xs sm:text-sm truncate">{viewingRolePopup.description}</p>
+                </div>
+              </div>
+              <button
+                onClick={() => { setViewingRolePopup(null); setViewingRolePopupPermissions([]); }}
+                className="p-1.5 sm:p-2 hover:bg-white/10 rounded-lg transition-colors flex-shrink-0"
+              >
+                <X className="w-4 h-4 sm:w-5 sm:h-5 text-white" />
+              </button>
+            </div>
+
+            {/* Body */}
+            <div className="p-3 sm:p-6 overflow-y-auto flex-1">
+              <div className="grid grid-cols-3 gap-2 sm:gap-4 mb-4 sm:mb-6 p-3 sm:p-4 bg-gray-50 rounded-lg">
+                <div>
+                  <div className="text-[10px] sm:text-xs text-gray-500 uppercase tracking-wide mb-0.5 sm:mb-1">Role Code</div>
+                  <div className="font-medium text-gray-900 text-xs sm:text-base truncate">{viewingRolePopup.code}</div>
+                </div>
+                <div>
+                  <div className="text-[10px] sm:text-xs text-gray-500 uppercase tracking-wide mb-0.5 sm:mb-1">Users</div>
+                  <div className="font-medium text-gray-900 text-xs sm:text-base">{viewingRolePopup.user_count}</div>
+                </div>
+                <div>
+                  <div className="text-[10px] sm:text-xs text-gray-500 uppercase tracking-wide mb-0.5 sm:mb-1">Permissions</div>
+                  <div className="font-medium text-gray-900 text-xs sm:text-base">{viewingRolePopupPermissions.length}</div>
+                </div>
+              </div>
+
+              <h3 className="text-xs sm:text-sm font-semibold text-gray-900 uppercase tracking-wide mb-3 sm:mb-4">
+                Allocated Permissions ({viewingRolePopupPermissions.length})
+              </h3>
+
+              {isViewingRolePopupLoading ? (
+                <div className="flex items-center justify-center py-12">
+                  <Loader2 className="w-6 h-6 text-blue-500 animate-spin" />
+                </div>
+              ) : viewingRolePopupPermissions.length === 0 ? (
+                <div className="text-center py-10 sm:py-12">
+                  <Shield className="w-10 h-10 sm:w-12 sm:h-12 text-gray-300 mx-auto mb-3" />
+                  <p className="text-gray-500 text-sm">No permissions allocated</p>
+                </div>
+              ) : (
+                <div className="space-y-4 sm:space-y-6">
+                  {Object.entries(
+                    viewingRolePopupPermissions.reduce((acc, perm) => {
+                      const module = perm.module || 'other';
+                      if (!acc[module]) acc[module] = [];
+                      acc[module].push(perm);
+                      return acc;
+                    }, {} as Record<string, Permission[]>)
+                  ).map(([module, perms]) => (
+                    <div key={module} className="border border-gray-200 rounded-lg overflow-hidden">
+                      <div className="bg-gray-100 px-3 sm:px-4 py-2 border-b border-gray-200">
+                        <h4 className="font-semibold text-gray-900 capitalize text-xs sm:text-sm">
+                          {module.replace(/_/g, ' ')} ({perms.length})
+                        </h4>
+                      </div>
+                      <div className="p-2 sm:p-4 grid grid-cols-1 md:grid-cols-2 gap-2 sm:gap-3">
+                        {perms.map((perm) => (
+                          <div
+                            key={perm.id}
+                            className="flex items-start gap-2 sm:gap-3 p-2 sm:p-3 bg-gray-50 rounded-lg border border-gray-200"
+                          >
+                            <div className={`w-6 h-6 sm:w-8 sm:h-8 rounded flex items-center justify-center flex-shrink-0 ${
+                              perm.action === 'read'   ? 'bg-blue-100 text-blue-600' :
+                              perm.action === 'create' ? 'bg-green-100 text-green-600' :
+                              perm.action === 'update' ? 'bg-yellow-100 text-yellow-600' :
+                              perm.action === 'delete' ? 'bg-red-100 text-red-600' :
+                              'bg-purple-100 text-purple-600'
+                            }`}>
+                              <span className="text-[10px] sm:text-xs font-bold uppercase">{perm.action[0]}</span>
+                            </div>
+                            <div className="flex-1 min-w-0">
+                              <div className="font-medium text-xs sm:text-sm text-gray-900">{perm.name}</div>
+                              <div className="text-[10px] sm:text-xs text-gray-500 font-mono truncate">{perm.code}</div>
+                            </div>
+                          </div>
+                        ))}
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
+
+            {/* Footer */}
+            <div className="bg-gray-50 px-4 sm:px-6 py-3 sm:py-4 flex flex-col sm:flex-row items-start sm:items-center justify-between gap-2 sm:gap-3 border-t border-gray-200">
+              <div className="text-sm text-gray-500">
+                {viewingRolePopup.is_system && (
+                  <span className="inline-flex items-center gap-1.5 px-2 sm:px-2.5 py-0.5 sm:py-1 bg-gray-200 text-gray-700 rounded-full text-[10px] sm:text-xs font-medium">
+                    <Lock className="w-3 h-3" />
+                    System Role (Read-Only)
+                  </span>
+                )}
+              </div>
+              <button
+                onClick={() => { setViewingRolePopup(null); setViewingRolePopupPermissions([]); }}
+                className="w-full sm:w-auto px-4 py-2 bg-gray-900 text-white rounded-lg hover:bg-gray-800 transition-colors font-medium text-xs sm:text-sm"
+              >
+                Close
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
     </main>
   );
 }

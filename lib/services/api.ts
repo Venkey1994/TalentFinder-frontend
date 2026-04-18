@@ -49,13 +49,15 @@ export const setTokens = (access: string, refresh: string) => {
       if (typeof navigator === 'undefined') return { name: 'unknown', isIOS: false };
 
       const ua = navigator.userAgent.toLowerCase();
+      const isIOS = /iphone|ipad|ipod/.test(ua);
       return {
         name: ua.includes('firefox') ? 'firefox'
+            : isIOS && ua.includes('safari') ? 'ios-safari'
             : ua.includes('safari') && !ua.includes('chrome') ? 'safari'
             : ua.includes('arc') ? 'arc'
             : ua.includes('chrome') ? 'chrome'
             : 'other',
-        isIOS: /iphone|ipad|ipod/.test(ua),
+        isIOS,
         platform: navigator.platform
       };
     };
@@ -93,7 +95,7 @@ export const setTokens = (access: string, refresh: string) => {
     }
 
     // iOS Safari has unique cookie limitations in web views
-    if (browser.isIOS && browser.name === 'safari') {
+    if (browser.isIOS && (browser.name === 'safari' || browser.name === 'ios-safari')) {
       // iOS Safari in standalone/web view mode may not persist cookies
       // Ensure localStorage is the source of truth
       console.log('[AUTH] iOS Safari detected - localStorage will be primary storage');
@@ -103,12 +105,21 @@ export const setTokens = (access: string, refresh: string) => {
 
 export const getTokens = () => {
   if (!accessToken && typeof window !== 'undefined') {
-    accessToken = localStorage.getItem('accessToken');
-    refreshToken = localStorage.getItem('refreshToken');
-    // ✅ NEW: Restore permission version from storage
-    const storedVersion = localStorage.getItem('permission_version');
-    if (storedVersion) {
-      permissionVersion = parseInt(storedVersion, 10);
+    // Try localStorage first; fall back to cookies (Firefox private mode can restrict localStorage)
+    try {
+      accessToken = localStorage.getItem('accessToken');
+      refreshToken = localStorage.getItem('refreshToken');
+      const storedVersion = localStorage.getItem('permission_version');
+      if (storedVersion) {
+        permissionVersion = parseInt(storedVersion, 10);
+      }
+    } catch {
+      // localStorage unavailable (e.g. Firefox strict ETP in private mode)
+    }
+    // Cookie fallback — set by setTokens() alongside localStorage
+    if (!accessToken) {
+      accessToken = Cookies.get('accessToken') ?? null;
+      refreshToken = Cookies.get('refreshToken') ?? null;
     }
   }
   return { accessToken, refreshToken };
@@ -307,6 +318,22 @@ export const dispatchUnitsConsumed = () => {
   }
 };
 
+// Custom event for plan change pending (403 SUSPENDED or WebSocket push)
+export const PLAN_CHANGE_PENDING_EVENT = 'plan-change-pending';
+
+export interface PlanChangePendingDetail {
+  notification_id?: string;
+  change_type?: string;
+  deadline?: string;
+  message?: string;
+}
+
+export const dispatchPlanChangePendingEvent = (detail: PlanChangePendingDetail) => {
+  if (typeof window !== 'undefined') {
+    window.dispatchEvent(new CustomEvent(PLAN_CHANGE_PENDING_EVENT, { detail }));
+  }
+};
+
 // ✅ NEW: Permission version check interceptor - runs BEFORE error handling
 // This checks if permissions have changed on the server and triggers a token refresh
 api.interceptors.response.use(
@@ -408,6 +435,19 @@ api.interceptors.response.use(
   (error) => Promise.reject(error)
 );
 
+// Guard flag: prevent multiple simultaneous PAYMENT_PENDING redirects firing from concurrent 402 errors
+// Exported so layout.tsx listener uses the SAME guard — prevents duplicate hard reloads
+let paymentRedirectInProgress = false;
+
+export const redirectToPaymentPage = (tenant_id: string, plan_id: string) => {
+  if (!paymentRedirectInProgress && typeof window !== 'undefined' && !window.location.pathname.includes('/complete-payment')) {
+    paymentRedirectInProgress = true;
+    const t = encodeParam(tenant_id);
+    const p = encodePlanId(plan_id);
+    window.location.href = `/complete-payment?t=${encodeURIComponent(t)}&p=${encodeURIComponent(p)}`;
+  }
+};
+
 // Response interceptor - handle token refresh and subscription errors
 api.interceptors.response.use(
   (response) => response,
@@ -421,20 +461,23 @@ api.interceptors.response.use(
         console.log('[API] Payment pending detected, redirecting to payment page...');
         // Dispatch event for global UI handling
         dispatchPaymentPendingEvent(detail.detail);
-        // Redirect to payment completion page (only if not already on that page)
-        if (typeof window !== 'undefined' && !window.location.pathname.includes('/complete-payment')) {
-          const { tenant_id, plan_id } = detail.detail;
-          const t = encodeParam(tenant_id);
-          const p = encodePlanId(plan_id);
-          window.location.href = `/complete-payment?t=${encodeURIComponent(t)}&p=${encodeURIComponent(p)}`;
-        }
+        // Use shared redirect function — if layout listener already fired this (synchronously,
+        // during dispatchPaymentPendingEvent above), the guard is already set and this is a no-op
+        redirectToPaymentPage(detail.detail.tenant_id, detail.detail.plan_id);
         return Promise.reject(error);
       }
     }
 
     // Handle SUBSCRIPTION_INACTIVE error (403 with specific error_code)
     if (error.response?.status === 403) {
-      const detail = error.response.data as { detail?: SubscriptionInactiveDetail };
+      const detail = error.response.data as { detail?: SubscriptionInactiveDetail & { error_type?: string } };
+
+      // Check if suspension is due to plan changes (SUSPENDED error_type)
+      if (detail?.detail?.error_type === 'SUSPENDED') {
+        dispatchPlanChangePendingEvent({ message: detail?.detail?.message });
+        return Promise.reject(error);
+      }
+
       if (detail?.detail?.error_code === 'SUBSCRIPTION_INACTIVE') {
         // Skip modal dispatch if user is already on the subscription page (where they can renew)
         const isOnSubscriptionPage = typeof window !== 'undefined' &&

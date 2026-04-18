@@ -17,6 +17,7 @@ import {
 } from 'lucide-react';
 import { toast } from 'sonner';
 import { useGlobalDialog } from '@/components/providers/GlobalDialogProvider';
+import { formatIST } from '@/lib/utils/dateUtils';
 import authService from '@/lib/services/authService';
 import rbacService from '@/lib/services/rbacService';
 import {
@@ -171,14 +172,6 @@ export default function RoleManagement() {
     } catch (error) {
       console.error('Error loading role permissions:', error);
       toast.error('Failed to load role permissions');
-    }
-  };
-
-  const formatDate = (dateStr: string) => {
-    try {
-      return new Date(dateStr).toLocaleString();
-    } catch {
-      return dateStr;
     }
   };
 
@@ -655,7 +648,7 @@ export default function RoleManagement() {
                       </div>
                     </td>
                     <td className="px-4 lg:px-6 py-4">
-                      <div className="text-sm text-gray-600">{formatDate(log.performed_at)}</div>
+                      <div className="text-sm text-gray-600">{formatIST(log.performed_at)}</div>
                     </td>
                     <td className="px-4 lg:px-6 py-4">
                       {formatAuditChanges(log.action, log.changes)}
@@ -680,7 +673,7 @@ export default function RoleManagement() {
                   }`}>
                     {getAuditActionLabel(log.action)}
                   </span>
-                  <span className="text-[10px] sm:text-xs text-gray-400">{formatDate(log.performed_at)}</span>
+                  <span className="text-[10px] sm:text-xs text-gray-400">{formatIST(log.performed_at)}</span>
                 </div>
                 <div>
                   <div className="text-xs sm:text-sm font-medium text-gray-900">{log.entity_name || log.entity_id}</div>
@@ -709,7 +702,7 @@ export default function RoleManagement() {
 
       {/* View Permissions Modal (Read-Only) */}
       {viewingRole && (
-        <div className="fixed inset-0 bg-black bg-opacity-50 flex items-center justify-center z-50 p-4">
+        <div className="fixed inset-0 bg-black/50 flex items-center justify-center z-50 p-4">
           <div className="bg-white rounded-xl shadow-2xl max-w-[95vw] sm:max-w-lg md:max-w-2xl lg:max-w-4xl w-full max-h-[90vh] overflow-hidden flex flex-col">
             {/* Modal Header */}
             <div className="bg-gradient-to-r from-blue-500 to-blue-600 px-4 sm:px-6 py-3 sm:py-4 flex items-center justify-between gap-3">
@@ -799,7 +792,6 @@ export default function RoleManagement() {
                               </div>
                               <div className="flex-1 min-w-0">
                                 <div className="font-medium text-xs sm:text-sm text-gray-900">{perm.name}</div>
-                                <div className="text-[10px] sm:text-xs text-gray-500 font-mono truncate">{perm.code}</div>
                               </div>
                             </div>
                           ))}

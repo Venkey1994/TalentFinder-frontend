@@ -34,6 +34,7 @@ import { toast } from 'sonner';
 import { User, Tenant } from '@/lib/types/tenant';
 import WelcomeBanner from '@/components/dashboard/WelcomeBanner';
 import { useAuth } from '@/lib/hooks/useAuth';
+import { formatISTDate } from '@/lib/utils/dateUtils';
 
 // Module-level cache to prevent duplicate API calls across remounts
 const dashboardCache = {
@@ -112,6 +113,7 @@ export default function EnhancedDashboard({ user, tenant }: EnhancedDashboardPro
 
   // Permission checks
   const canCreateJD = hasPermission('canCreateJD') || isTenantAdminRole;
+  const canUpdateJD = hasPermission('canUpdateJD') || isTenantAdminRole;
   const canUploadResumes = hasPermission('canUploadResumes') || isTenantAdminRole;
   const canViewResumes = hasPermission('canViewResumes') || isTenantAdminRole;
 
@@ -141,46 +143,57 @@ export default function EnhancedDashboard({ user, tenant }: EnhancedDashboardPro
 
       setLoadingJDs(true);
       try {
-        // Fetch published JDs (filtered by logged-in user)
-        const publishedResponse = await jdService.list({
-          status: 'published',
-          page_size: 5,
-          page: 1,
-          source: 'my-jds',
-        });
-        if (controller.signal.aborted) return;
-        setPublishedJDs(publishedResponse.items || []);
+        // Kick off the independent, bounded fetches in parallel:
+        //   - preview lists (published/draft top 5)
+        //   - first page of all JDs for aggregation
+        //   - resume total count
+        // The remaining JD pages (if any) are fetched after, but capped to avoid runaway loops.
+        const FIRST_PAGE_SIZE = 100;
+        const MAX_JD_PAGES = 10; // hard cap: never fetch more than 1000 JDs on the dashboard
 
-        // Fetch draft JDs (filtered by logged-in user)
-        const draftResponse = await jdService.list({
-          status: 'draft',
-          page_size: 5,
-          page: 1,
-          source: 'my-jds',
-        });
+        const [publishedResult, draftResult, firstPageResult, resumeResult] =
+          await Promise.allSettled([
+            jdService.list({ status: 'published', page_size: 5, page: 1, source: 'my-jds' }),
+            jdService.list({ status: 'draft', page_size: 5, page: 1, source: 'my-jds' }),
+            jdService.list({ page_size: FIRST_PAGE_SIZE, page: 1, source: 'my-jds' }),
+            resumeService.list({ page_size: 1, page: 1 }),
+          ]);
         if (controller.signal.aborted) return;
+
+        const publishedResponse =
+          publishedResult.status === 'fulfilled'
+            ? publishedResult.value
+            : { items: [], total: 0, page: 1, page_size: 5, total_pages: 0 };
+        const draftResponse =
+          draftResult.status === 'fulfilled'
+            ? draftResult.value
+            : { items: [], total: 0, page: 1, page_size: 5, total_pages: 0 };
+
+        setPublishedJDs(publishedResponse.items || []);
         setDraftJDs(draftResponse.items || []);
 
-        // Fetch all JDs for stats and status counts (fetch multiple pages if needed, filtered by user)
         let allJDs: JDResponse[] = [];
-        let currentPage = 1;
-        let hasMore = true;
+        let totalPages = 0;
+        if (firstPageResult.status === 'fulfilled') {
+          allJDs = [...firstPageResult.value.items];
+          totalPages = firstPageResult.value.total_pages || 0;
+        } else {
+          console.error('Failed to fetch JDs first page:', firstPageResult.reason);
+        }
 
-        while (hasMore) {
-          const response = await jdService.list({
-            page_size: 100,
-            page: currentPage,
-            source: 'my-jds',
-          });
+        // Fetch any remaining pages in parallel, capped at MAX_JD_PAGES total.
+        const lastPage = Math.min(totalPages, MAX_JD_PAGES);
+        if (lastPage > 1) {
+          const remainingPages = [];
+          for (let p = 2; p <= lastPage; p++) {
+            remainingPages.push(
+              jdService.list({ page_size: FIRST_PAGE_SIZE, page: p, source: 'my-jds' })
+            );
+          }
+          const rest = await Promise.allSettled(remainingPages);
           if (controller.signal.aborted) return;
-
-          allJDs = [...allJDs, ...response.items];
-
-          // Check if there are more pages
-          if (currentPage >= response.total_pages) {
-            hasMore = false;
-          } else {
-            currentPage++;
+          for (const r of rest) {
+            if (r.status === 'fulfilled') allJDs = allJDs.concat(r.value.items);
           }
         }
 
@@ -214,17 +227,10 @@ export default function EnhancedDashboard({ user, tenant }: EnhancedDashboardPro
           0
         );
 
-        // Fetch total resume count from resume API
-        let totalResumes = 0;
-        try {
-          const resumeResponse = await resumeService.list({
-            page_size: 1,
-            page: 1,
-          });
-          if (controller.signal.aborted) return;
-          totalResumes = resumeResponse.total || 0;
-        } catch (resumeError) {
-          console.error('Failed to fetch resume count:', resumeError);
+        const totalResumes =
+          resumeResult.status === 'fulfilled' ? resumeResult.value.total || 0 : 0;
+        if (resumeResult.status === 'rejected') {
+          console.error('Failed to fetch resume count:', resumeResult.reason);
         }
 
         const newStats = {
@@ -277,6 +283,8 @@ export default function EnhancedDashboard({ user, tenant }: EnhancedDashboardPro
     }
 
     const controller = new AbortController();
+    // Abort the quota request if it hangs for more than 15s so the dashboard never freezes.
+    const timeoutId = setTimeout(() => controller.abort(), 15000);
 
     const fetchQuotaStatus = async () => {
       hasFetchedQuotaStatus.current = true;
@@ -387,6 +395,7 @@ export default function EnhancedDashboard({ user, tenant }: EnhancedDashboardPro
           toast.error('Failed to load quota data');
         }
       } finally {
+        clearTimeout(timeoutId);
         if (!controller.signal.aborted) {
           setLoadingQuota(false);
         }
@@ -396,6 +405,7 @@ export default function EnhancedDashboard({ user, tenant }: EnhancedDashboardPro
     fetchQuotaStatus();
 
     return () => {
+      clearTimeout(timeoutId);
       controller.abort();
     };
   }, [user?.id]);
@@ -477,76 +487,76 @@ export default function EnhancedDashboard({ user, tenant }: EnhancedDashboardPro
           <div className="grid gap-4 grid-cols-1 sm:grid-cols-2 lg:grid-cols-4">
             {/* Published JDs */}
             <div
-              className="p-4 rounded-lg border-2 border-green-200 bg-green-50 hover:border-green-300 transition-all cursor-pointer"
+              className="p-4 rounded-lg border-2 border-green-200 bg-green-50 hover:border-green-300 dark:bg-green-900/20 dark:border-green-800 dark:hover:border-green-700 transition-all cursor-pointer"
               onClick={() => router.push('/recruitment/job-openings?status=published')}
             >
-              <div className="text-2xl sm:text-3xl lg:text-4xl font-bold text-green-600 mb-1 sm:mb-2">
+              <div className="text-2xl sm:text-3xl lg:text-4xl font-bold text-green-600 dark:text-green-400 mb-1 sm:mb-2">
                 {jdStatusCounts.published}
               </div>
               <div className="flex items-center gap-2">
-                <div className="p-1.5 bg-green-100 rounded-lg">
-                  <CheckCircle className="h-4 w-4 text-green-600" />
+                <div className="p-1.5 bg-green-100 dark:bg-green-900/40 rounded-lg">
+                  <CheckCircle className="h-4 w-4 text-green-600 dark:text-green-400" />
                 </div>
                 <div>
-                  <h3 className="text-sm font-medium text-gray-900">Published</h3>
-                  <p className="text-xs text-gray-600">Active job postings</p>
+                  <h3 className="text-sm font-medium text-gray-900 dark:text-gray-100">Published</h3>
+                  <p className="text-xs text-gray-600 dark:text-gray-400">Active job postings</p>
                 </div>
               </div>
             </div>
 
             {/* Draft JDs */}
             <div
-              className="p-4 rounded-lg border-2 border-yellow-200 bg-yellow-50 hover:border-yellow-300 transition-all cursor-pointer"
+              className="p-4 rounded-lg border-2 border-yellow-200 bg-yellow-50 hover:border-yellow-300 dark:bg-yellow-900/20 dark:border-yellow-800 dark:hover:border-yellow-700 transition-all cursor-pointer"
               onClick={() => router.push('/recruitment/job-openings?status=draft')}
             >
-              <div className="text-2xl sm:text-3xl lg:text-4xl font-bold text-yellow-600 mb-1 sm:mb-2">
+              <div className="text-2xl sm:text-3xl lg:text-4xl font-bold text-yellow-600 dark:text-yellow-400 mb-1 sm:mb-2">
                 {jdStatusCounts.draft}
               </div>
               <div className="flex items-center gap-2">
-                <div className="p-1.5 bg-yellow-100 rounded-lg">
-                  <Edit2 className="h-4 w-4 text-yellow-600" />
+                <div className="p-1.5 bg-yellow-100 dark:bg-yellow-900/40 rounded-lg">
+                  <Edit2 className="h-4 w-4 text-yellow-600 dark:text-yellow-400" />
                 </div>
                 <div>
-                  <h3 className="text-sm font-medium text-gray-900">Draft</h3>
-                  <p className="text-xs text-gray-600">Incomplete postings</p>
+                  <h3 className="text-sm font-medium text-gray-900 dark:text-gray-100">Draft</h3>
+                  <p className="text-xs text-gray-600 dark:text-gray-400">Incomplete postings</p>
                 </div>
               </div>
             </div>
 
             {/* Disabled JDs */}
             <div
-              className="p-4 rounded-lg border-2 border-red-200 bg-red-50 hover:border-red-300 transition-all cursor-pointer"
+              className="p-4 rounded-lg border-2 border-red-200 bg-red-50 hover:border-red-300 dark:bg-red-900/20 dark:border-red-800 dark:hover:border-red-700 transition-all cursor-pointer"
               onClick={() => router.push('/recruitment/job-openings?status=disabled')}
             >
-              <div className="text-2xl sm:text-3xl lg:text-4xl font-bold text-red-600 mb-1 sm:mb-2">
+              <div className="text-2xl sm:text-3xl lg:text-4xl font-bold text-red-600 dark:text-red-400 mb-1 sm:mb-2">
                 {jdStatusCounts.disabled}
               </div>
               <div className="flex items-center gap-2">
-                <div className="p-1.5 bg-red-100 rounded-lg">
-                  <AlertCircle className="h-4 w-4 text-red-600" />
+                <div className="p-1.5 bg-red-100 dark:bg-red-900/40 rounded-lg">
+                  <AlertCircle className="h-4 w-4 text-red-600 dark:text-red-400" />
                 </div>
                 <div>
-                  <h3 className="text-sm font-medium text-gray-900">Disabled</h3>
-                  <p className="text-xs text-gray-600">Temporarily hidden</p>
+                  <h3 className="text-sm font-medium text-gray-900 dark:text-gray-100">Disabled</h3>
+                  <p className="text-xs text-gray-600 dark:text-gray-400">Temporarily hidden</p>
                 </div>
               </div>
             </div>
 
             {/* Archived JDs */}
             <div
-              className="p-4 rounded-lg border-2 border-gray-200 bg-gray-50 hover:border-gray-300 transition-all cursor-pointer"
+              className="p-4 rounded-lg border-2 border-gray-200 bg-gray-50 hover:border-gray-300 dark:bg-gray-800 dark:border-gray-700 dark:hover:border-gray-600 transition-all cursor-pointer"
               onClick={() => router.push('/recruitment/job-openings?status=archived')}
             >
-              <div className="text-2xl sm:text-3xl lg:text-4xl font-bold text-gray-600 mb-1 sm:mb-2">
+              <div className="text-2xl sm:text-3xl lg:text-4xl font-bold text-gray-600 dark:text-gray-300 mb-1 sm:mb-2">
                 {jdStatusCounts.archived}
               </div>
               <div className="flex items-center gap-2">
-                <div className="p-1.5 bg-gray-100 rounded-lg">
-                  <Archive className="h-4 w-4 text-gray-600" />
+                <div className="p-1.5 bg-gray-100 dark:bg-gray-700 rounded-lg">
+                  <Archive className="h-4 w-4 text-gray-600 dark:text-gray-400" />
                 </div>
                 <div>
-                  <h3 className="text-sm font-medium text-gray-900">Archived</h3>
-                  <p className="text-xs text-gray-600">Closed postings</p>
+                  <h3 className="text-sm font-medium text-gray-900 dark:text-gray-100">Archived</h3>
+                  <p className="text-xs text-gray-600 dark:text-gray-400">Closed postings</p>
                 </div>
               </div>
             </div>
@@ -705,19 +715,21 @@ export default function EnhancedDashboard({ user, tenant }: EnhancedDashboardPro
                         {jd.created_at && (
                           <span className="flex items-center gap-1">
                             <Calendar className="h-3 w-3" />
-                            {new Date(jd.created_at).toLocaleDateString()}
+                            {formatISTDate(jd.created_at)}
                           </span>
                         )}
                       </div>
                     </div>
-                    <Button
-                      variant="outline"
-                      size="sm"
-                      onClick={() => handleViewJobDetails(jd)}
-                      className="ml-2"
-                    >
-                      <Edit2 className="h-4 w-4" />
-                    </Button>
+                    {canUpdateJD && (
+                      <Button
+                        variant="outline"
+                        size="sm"
+                        onClick={() => handleViewJobDetails(jd)}
+                        className="ml-2"
+                      >
+                        <Edit2 className="h-4 w-4" />
+                      </Button>
+                    )}
                   </div>
                 ))}
               </div>

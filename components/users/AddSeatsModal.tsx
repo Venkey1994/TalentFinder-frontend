@@ -194,6 +194,7 @@ export default function AddSeatsModal({
         },
         body: JSON.stringify({
           quantity: totalSeats,
+          payment_method: 'razorpay',
           razorpay_payment_id: paymentResponse.razorpay_payment_id,
           razorpay_order_id: paymentResponse.razorpay_order_id,
           razorpay_signature: paymentResponse.razorpay_signature,
@@ -208,7 +209,18 @@ export default function AddSeatsModal({
       const data = await response.json();
 
       if (!response.ok) {
+        const contentType = response.headers.get('content-type') || '';
+        if (!contentType.includes('application/json')) {
+          throw new Error('Service temporarily unavailable. Your payment was not charged. Please try again.');
+        }
         throw new Error(data.detail?.message || data.detail || 'Failed to purchase seats');
+      }
+
+      if (data.status === 'pending') {
+        setPurchaseSuccess('Payment received! Your seats are being activated in the background and will appear shortly.');
+        toast.success('Payment received! Seats activation in progress.');
+        onSuccess?.();
+        return;
       }
 
       const successMsg = `${totalSeats} seat${totalSeats > 1 ? 's' : ''} added to your account!`;

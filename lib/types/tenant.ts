@@ -36,6 +36,11 @@ export interface Permission {
   canCreateAssessments: boolean;// Create Assessments
   canUpdateAssessments?: boolean;// Edit Assessments
   canDeleteAssessments?: boolean;// Delete Assessments
+  canDownloadAssessmentPDF?: boolean;// Download PDF reports for assessment results
+  canViewHRQuestionBank?: boolean;
+  canCreateHRQuestionBank?: boolean;
+  canUpdateHRQuestionBank?: boolean;
+  canDeleteHRQuestionBank?: boolean;
 
   // Analytics & Reports
   canViewAnalytics: boolean;    // Reports & Analytics
@@ -59,6 +64,7 @@ export interface Permission {
   // Granular settings section view permissions
   canViewGeneralSettings?: boolean;
   canViewPermissionsRoles?: boolean;
+  canViewRoles?: boolean;
   canViewApiManagement?: boolean;
   canViewBranding?: boolean;
   canViewSecuritySettings?: boolean;
@@ -76,9 +82,24 @@ export interface Permission {
   canManageBranding?: boolean;
   canManageSecuritySettings?: boolean;
 
+  // Teams
+  canViewTeams?: boolean;
+  canCreateTeams?: boolean;
+  canUpdateTeams?: boolean;
+  canDeleteTeams?: boolean;
+  canViewTeamUsage?: boolean;
+
   // RBAC06: Feature flags
   canViewScoring?: boolean;      // NEW: View resume scoring page/results
   canRunScoring?: boolean;       // Run scoring operations
+  canViewAIInterviews?: boolean;
+  canCreateAIInterviews?: boolean;
+  canUpdateAIInterviews?: boolean;
+  canShareAIInterviews?: boolean;
+  canInviteAIInterviews?: boolean;
+  canPublishAIInterviews?: boolean;
+  canArchiveAIInterviews?: boolean;
+  canDeleteAIInterviews?: boolean;
   canRunAiInterviews?: boolean;
   canViewAiMatch?: boolean;      // NEW: View AI talent match page/results
   canRunAiMatch?: boolean;       // Run AI match operations
@@ -147,6 +168,7 @@ export interface User {
   role: UserRole;
   tenantId: string;
   permissions: Permission;
+  permissionCodes?: string[];
   phone?: string;
   avatarUrl?: string;
   isActive?: boolean;
@@ -166,6 +188,7 @@ export interface User {
   suspensionNotes?: string;
   suspendedAt?: string;
   tenantSubdomain?: string;
+  tenantAdminEmail?: string;
 }
 
 export interface PlanLimits {
@@ -243,6 +266,7 @@ export const getPermissionsForRole = (role: UserRole): Permission => {
         canCreateAssessments: true,
         canUpdateAssessments: true,
         canDeleteAssessments: true,
+        canDownloadAssessmentPDF: true,
         // Analytics & Admin
         canViewAnalytics: true,
         canManageSettings: true,
@@ -282,6 +306,7 @@ export const getPermissionsForRole = (role: UserRole): Permission => {
         canCreateAssessments: true,
         canUpdateAssessments: true,
         canDeleteAssessments: true,
+        canDownloadAssessmentPDF: true,
         // Analytics & Admin
         canViewAnalytics: true,
         canManageSettings: false,
@@ -318,6 +343,7 @@ export const getPermissionsForRole = (role: UserRole): Permission => {
         canCreateAssessments: false,
         canUpdateAssessments: false,
         canDeleteAssessments: false,
+        canDownloadAssessmentPDF: false,
         // Analytics & Admin
         canViewAnalytics: true,
         canManageSettings: false,
